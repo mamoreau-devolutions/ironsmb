@@ -8,9 +8,9 @@ use ironsmb_core::ReadCursor;
 pub use ironsmb_pdu::fscc::DirectoryEntry;
 use ironsmb_pdu::fscc::{FileAttributes, FileInformationClass, FileNetworkOpenInformation, FileTime, InfoType};
 use ironsmb_pdu::{
-    CloseFlags, CloseRequest, Command, CreateResponse, FileId, FlushRequest, IoctlFlags, IoctlRequest, NtStatus,
-    QueryDirectoryFlags, QueryDirectoryRequest, QueryInfoRequest, ReadRequest, RequestBody, ResponseBody,
-    SetInfoRequest, WriteFlags, WriteRequest,
+    CloseFlags, CloseRequest, Command, CreateResponse, FileId, FlushRequest, IoctlFlags, IoctlRequest, LockElement,
+    LockFlags, LockRequest, NtStatus, QueryDirectoryFlags, QueryDirectoryRequest, QueryInfoRequest, ReadRequest,
+    RequestBody, ResponseBody, SetInfoRequest, WriteFlags, WriteRequest,
 };
 use tokio::task::JoinSet;
 
@@ -300,6 +300,63 @@ impl File {
             .send(RequestBody::Flush(request), 0)
             .await?
             .check(Command::Flush)?;
+        Ok(())
+    }
+
+    /// Locks a byte range, waiting until no other open holds a conflicting lock ([MS-SMB2] 3.2.4.19).
+    ///
+    /// An exclusive lock keeps other opens from reading and writing the range; a shared lock lets every open
+    /// read it and none write it. Dropping the future (or a request timeout) cancels the wait on the server.
+    pub async fn lock(&self, offset: u64, length: u64, exclusive: bool) -> Result<()> {
+        let flags = if exclusive {
+            LockFlags::EXCLUSIVE_LOCK
+        } else {
+            LockFlags::SHARED_LOCK
+        };
+        self.lock_ranges(&[LockElement { offset, length, flags }]).await
+    }
+
+    /// Locks a byte range if no other open holds a conflicting lock; returns `false` if one does.
+    pub async fn try_lock(&self, offset: u64, length: u64, exclusive: bool) -> Result<bool> {
+        let mut flags = LockFlags::FAIL_IMMEDIATELY;
+        flags |= if exclusive {
+            LockFlags::EXCLUSIVE_LOCK
+        } else {
+            LockFlags::SHARED_LOCK
+        };
+        match self.lock_ranges(&[LockElement { offset, length, flags }]).await {
+            Ok(()) => Ok(true),
+            Err(Error::Status {
+                status: NtStatus::LOCK_NOT_GRANTED | NtStatus::FILE_LOCK_CONFLICT,
+                ..
+            }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Releases a range locked by this handle; `offset` and `length` must match the lock exactly.
+    pub async fn unlock(&self, offset: u64, length: u64) -> Result<()> {
+        self.lock_ranges(&[LockElement {
+            offset,
+            length,
+            flags: LockFlags::UNLOCK,
+        }])
+        .await
+    }
+
+    /// Sends one LOCK request with these elements: all unlocks, or locks that all have
+    /// `FAIL_IMMEDIATELY` when there is more than one (the server takes all of them or none).
+    pub async fn lock_ranges(&self, locks: &[LockElement]) -> Result<()> {
+        let request = LockRequest {
+            lock_sequence: 0,
+            file_id: self.handle.file_id,
+            locks: locks.to_vec(),
+        };
+        self.handle
+            .tree
+            .send(RequestBody::Lock(request), 0)
+            .await?
+            .check(Command::Lock)?;
         Ok(())
     }
 

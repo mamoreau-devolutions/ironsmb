@@ -8,10 +8,17 @@ implements the commands a file client needs.
 
 - Dialects 2.0.2, 2.1, 3.0, 3.0.2 and 3.1.1, with preauthentication integrity for 3.1.1.
 - Signing (HMAC-SHA256, AES-CMAC, AES-GMAC) and encryption (AES-128/256-CCM/GCM), per session or per share.
-- NEGOTIATE, SESSION_SETUP, LOGOFF, TREE_CONNECT, TREE_DISCONNECT, CREATE, CLOSE, FLUSH, READ, WRITE, LOCK
-  (always granted), IOCTL (`FSCTL_VALIDATE_NEGOTIATE_INFO`), ECHO, QUERY_DIRECTORY, QUERY_INFO, SET_INFO,
-  and compound requests.
-- No oplocks, leases, durable handles, change notifications, named pipes or security descriptors.
+- NEGOTIATE, SESSION_SETUP (with reauthentication), LOGOFF, TREE_CONNECT, TREE_DISCONNECT, CREATE, CLOSE,
+  FLUSH, READ, WRITE, LOCK, CANCEL, IOCTL (`FSCTL_VALIDATE_NEGOTIATE_INFO`, `FSCTL_DFS_GET_REFERRALS`,
+  `FSCTL_PIPE_TRANSCEIVE`), ECHO, QUERY_DIRECTORY, QUERY_INFO, SET_INFO, and compound requests.
+- Session expiry (`ServerConfig::session_lifetime`): requests on an expired session get
+  `STATUS_NETWORK_SESSION_EXPIRED` until the client reauthenticates.
+- Byte-range locks shared by every connection: a blocked LOCK gets an interim response and completes when the
+  range is released, or with `STATUS_CANCELLED` on CANCEL; reads and writes respect the locks.
+- DFS roots (`Share::with_dfs_link`): paths under a link get `STATUS_PATH_NOT_COVERED`, and referrals point to
+  the link targets.
+- The `srvsvc` named pipe on `IPC$`, with DCE/RPC `NetrShareEnum` at level 1.
+- No oplocks, leases, durable handles, change notifications or security descriptors.
 
 ```rust,no_run
 use ironsmb_server::{Server, ServerConfig, Share, User};

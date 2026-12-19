@@ -18,8 +18,15 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **Client**: concurrent requests on one connection, credit management, multi-credit (large MTU) reads and
   writes, pipelined transfers, compound responses, interim `STATUS_PENDING` responses; open, read, write,
   list (with wildcards), stat, rename, delete, truncate, flush, query and set information, FSCTLs
+- **Sessions**: reauthentication when the server reports `STATUS_NETWORK_SESSION_EXPIRED` (the failed request
+  is sent again), or on demand with the same or new credentials
+- **Locks and cancel**: byte-range locks (shared or exclusive, blocking or not); dropping a request future,
+  or a request timeout, sends SMB2 CANCEL
+- **DFS**: DFS shares (`SMB2_FLAGS_DFS_OPERATIONS` paths), referrals (`FSCTL_DFS_GET_REFERRALS`, versions 1
+  to 4) and a resolver that follows links across shares and servers
+- **Share enumeration**: srvsvc `NetrShareEnum` over DCE/RPC on the `\PIPE\srvsvc` named pipe
 - **Test server**: a small SMB2/SMB3 server backed by local directories, used for end-to-end tests of every
-  dialect, signing algorithm and cipher
+  dialect, signing algorithm and cipher, and of session expiry, locks, DFS namespaces and share enumeration
 
 ## Crates
 
@@ -63,6 +70,21 @@ Command line:
 ```sh
 cargo run -p ironsmb-cli -- ls '\\fs.example.com\data\reports' -u 'EXAMPLE\alice' -p '...'
 cargo run -p ironsmb-cli -- info '\\localhost\IPC$' --sspi system   # Windows: as the current user
+cargo run -p ironsmb-cli -- shares '\\localhost' --sspi system
+cargo run -p ironsmb-cli -- resolve '\\example.com\namespace\link\file.txt' -u 'EXAMPLE\alice' -p '...'
+```
+
+Following DFS links in code:
+
+```rust,no_run
+use ironsmb::tokio::{ClientConfig, Credentials, DfsResolver};
+
+# async fn example() -> ironsmb::tokio::Result<()> {
+let resolver = DfsResolver::new(Credentials::new(r"EXAMPLE\alice", "..."), ClientConfig::default());
+let resolved = resolver.resolve(r"\\example.com\namespace\reports\q3.csv").await?;
+let bytes = resolved.tree.read_file(&resolved.path).await?;
+# Ok(())
+# }
 ```
 
 ## Testing
@@ -81,7 +103,10 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 ## Known limitations
 
 - Oplocks and leases, durable and persistent handles, multichannel, SMB Direct (RDMA), QUIC transport,
-  compression, DFS referrals and change notifications are not implemented.
+  compression and change notifications are not implemented.
+- DFS: domain-based namespaces need the domain and DC referrals of [MS-DFSC], which are not implemented
+  (namespace servers can be named directly); referrals are not cached, and the first target is used.
+- DCE/RPC is limited to share enumeration, without RPC-level authentication.
 - Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
   supported yet, so elsewhere sspi-rs with explicit credentials is used.
 - Kerberos talks to the KDC over TCP or UDP; KDC proxy URLs are not supported.

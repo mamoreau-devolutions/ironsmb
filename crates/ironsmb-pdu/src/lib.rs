@@ -2,6 +2,7 @@
 
 mod body;
 mod create;
+pub mod dfs;
 mod error;
 pub mod fscc;
 mod header;
@@ -10,6 +11,7 @@ mod ioctl;
 mod message;
 mod negotiate;
 mod query;
+pub mod rpc;
 mod session;
 mod status;
 mod transform;

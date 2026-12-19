@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use ironsmb::connector::{SspiBackend, SspiPackage};
 use ironsmb::pdu::Dialect;
-use ironsmb::tokio::{Client, ClientConfig, Credentials, EncryptionMode, Tree, UncPath};
+use ironsmb::tokio::{Client, ClientConfig, Credentials, DfsResolver, EncryptionMode, Tree, UncPath};
 use tokio::io::AsyncWriteExt as _;
 
 const USAGE: &str = "\
@@ -14,6 +14,8 @@ Usage: ironsmb <command> <\\\\server\\share[\\path]> [local-path] [options]
 
 Commands:
   info                 negotiate, authenticate and connect; print what was negotiated
+  shares               list the shares of the server (\\\\server is enough)
+  resolve              follow the DFS links of a path and print where it lives
   ls                   list a directory
   stat                 show the metadata of a file or directory
   cat                  print a file to stdout
@@ -122,8 +124,33 @@ async fn main() -> ExitCode {
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let path: UncPath = args.target.parse()?;
+    if args.command == "resolve" {
+        let port = path.port;
+        let resolver = DfsResolver::new(args.credentials, args.config).with_address_resolver(move |host| match port {
+            Some(port) => format!("{host}:{port}"),
+            None => format!("{host}:445"),
+        });
+        let resolved = resolver.resolve(&args.target).await?;
+        println!("{}", resolved.unc);
+        return Ok(());
+    }
     let client = Client::connect(path.address(), &path.server, args.config).await?;
     let session = client.authenticate(&args.credentials).await?;
+    if args.command == "shares" {
+        let mut shares = session.list_shares().await?;
+        shares.sort_by_key(|s| s.name.to_lowercase());
+        for share in shares {
+            let kind = match share.share_type & 0x0FFF_FFFF {
+                0 => "disk",
+                1 => "printer",
+                2 => "device",
+                3 => "ipc",
+                _ => "other",
+            };
+            println!("{:<24} {kind:<8} {}", share.name, share.remark);
+        }
+        return Ok(());
+    }
     let tree = session.tree_connect(&path.share).await?;
     let extra = || args.extra.clone().ok_or("this command needs a second path");
 

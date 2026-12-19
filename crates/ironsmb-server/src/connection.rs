@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, SigningAlgorithm, transform_session_id};
 use ironsmb_pdu::fscc::{AccessMask, DirectoryEntry};
@@ -16,10 +17,14 @@ use ironsmb_pdu::{
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio::net::tcp::OwnedReadHalf;
+use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 
 use crate::auth::Acceptor;
 use crate::config::{ServerConfig, Share};
+use crate::locks::{LockTable, Range};
+use crate::pipe::SrvsvcPipe;
 
 /// Credits the server lets a client hold.
 const MAX_CREDITS: u32 = 512;
@@ -54,6 +59,8 @@ pub(crate) struct Reply {
     pub(crate) force_sign: bool,
     /// File created by the request, for related compound requests.
     pub(crate) file_id: Option<FileId>,
+    /// Makes the reply an interim response with this `AsyncId`; the final response comes later.
+    pub(crate) async_id: Option<u64>,
 }
 
 impl Reply {
@@ -69,8 +76,23 @@ impl Reply {
             tree_id: None,
             force_sign: false,
             file_id: None,
+            async_id: None,
         }
     }
+}
+
+/// A LOCK request waiting for its range ([MS-SMB2] 3.3.4.2).
+pub(crate) struct PendingLock {
+    pub(crate) async_id: u64,
+    pub(crate) message_id: u64,
+    pub(crate) session_id: u64,
+    pub(crate) tree_id: u32,
+    pub(crate) file_id: FileId,
+    pub(crate) path: PathBuf,
+    pub(crate) range: Range,
+    pub(crate) encrypted: bool,
+    pub(crate) signed: bool,
+    pub(crate) credit_charge: u16,
 }
 
 /// Result of NEGOTIATE.
@@ -98,11 +120,22 @@ pub(crate) struct Session {
     pub(crate) trees: HashMap<u32, TreeConnect>,
     pub(crate) next_tree_id: u32,
     pub(crate) opens: HashMap<u64, Open>,
+    /// When the session expires (see [`ServerConfig::session_lifetime`]).
+    pub(crate) expires_at: Option<Instant>,
 }
 
 impl Session {
     pub(crate) fn is_valid(&self) -> bool {
         self.acceptor.is_none() && self.keys.is_some()
+    }
+
+    /// `true` while a reauthentication is in progress: the session keeps its keys.
+    pub(crate) fn is_reauthenticating(&self) -> bool {
+        self.acceptor.is_some() && self.keys.is_some()
+    }
+
+    pub(crate) fn is_expired(&self) -> bool {
+        self.expires_at.is_some_and(|t| Instant::now() >= t)
     }
 }
 
@@ -122,6 +155,8 @@ pub(crate) struct Open {
     pub(crate) access: AccessMask,
     pub(crate) delete_on_close: bool,
     pub(crate) search: Option<Search>,
+    /// Named pipe state, for opens on `IPC$`.
+    pub(crate) pipe: Option<SrvsvcPipe>,
 }
 
 /// State of a directory enumeration.
@@ -158,29 +193,92 @@ pub(crate) struct Connection {
     credits: u32,
     /// Sessions logged off by the current frame, removed once its responses are sealed.
     pub(crate) logged_off: Vec<u64>,
+    /// Identifies the connection in the lock table.
+    pub(crate) id: u64,
+    pub(crate) locks: Arc<LockTable>,
+    pub(crate) pending_locks: Vec<PendingLock>,
+    next_async_id: u64,
+    /// The frame being handled holds more than one request.
+    pub(crate) in_compound: bool,
 }
 
-pub(crate) async fn serve(mut stream: TcpStream, config: Arc<ServerConfig>) -> io::Result<()> {
-    let mut connection = Connection::new(config);
-    loop {
-        let Some(frame) = read_frame(&mut stream).await? else {
-            return Ok(());
-        };
-        match connection.handle_frame(&frame) {
-            Ok(Some(response)) => {
-                let framed = transport_frame(&response).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                stream.write_all(&framed).await?;
+pub(crate) async fn serve(
+    stream: TcpStream,
+    config: Arc<ServerConfig>,
+    locks: Arc<LockTable>,
+    id: u64,
+) -> io::Result<()> {
+    let mut connection = Connection::new(config, Arc::clone(&locks), id);
+    let result = run(stream, &mut connection, &locks).await;
+    locks.release(id, None);
+    result
+}
+
+async fn run(stream: TcpStream, connection: &mut Connection, locks: &LockTable) -> io::Result<()> {
+    let (mut reader, mut writer) = stream.into_split();
+    // Reading in its own task keeps `select!` from dropping a half-read frame.
+    let (tx, mut frames) = mpsc::channel(4);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            let frame = read_frame(&mut reader).await;
+            let end = !matches!(frame, Ok(Some(_)));
+            if tx.send(frame).await.is_err() || end {
+                return;
             }
-            Ok(None) => {}
+        }
+    });
+    let _abort = AbortOnDrop(reader_task);
+
+    loop {
+        let released = locks.released();
+        tokio::pin!(released);
+        released.as_mut().enable();
+
+        let mut responses = Vec::new();
+        match connection.retry_pending_locks() {
+            Ok(frames) => responses.extend(frames),
             Err(Disconnect(reason)) => {
                 debug!(reason, "closing connection");
                 return Ok(());
             }
         }
+        for response in responses {
+            write_response(&mut writer, &response).await?;
+        }
+
+        tokio::select! {
+            frame = frames.recv() => {
+                let Some(frame) = frame.transpose()?.flatten() else {
+                    return Ok(());
+                };
+                match connection.handle_frame(&frame) {
+                    Ok(Some(response)) => write_response(&mut writer, &response).await?,
+                    Ok(None) => {}
+                    Err(Disconnect(reason)) => {
+                        debug!(reason, "closing connection");
+                        return Ok(());
+                    }
+                }
+            }
+            () = &mut released, if !connection.pending_locks.is_empty() => {}
+        }
     }
 }
 
-async fn read_frame(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn write_response(writer: &mut tokio::net::tcp::OwnedWriteHalf, response: &[u8]) -> io::Result<()> {
+    let framed = transport_frame(response).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    writer.write_all(&framed).await
+}
+
+async fn read_frame(stream: &mut OwnedReadHalf) -> io::Result<Option<Vec<u8>>> {
     let mut header = [0u8; 4];
     match stream.read_exact(&mut header).await {
         Ok(_) => {}
@@ -194,8 +292,13 @@ async fn read_frame(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
 }
 
 impl Connection {
-    fn new(config: Arc<ServerConfig>) -> Self {
+    fn new(config: Arc<ServerConfig>, locks: Arc<LockTable>, id: u64) -> Self {
         Self {
+            id,
+            locks,
+            pending_locks: Vec::new(),
+            next_async_id: 1,
+            in_compound: false,
             config,
             negotiated: None,
             preauth: PreauthHash::default(),
@@ -211,6 +314,110 @@ impl Connection {
         self.negotiated
             .as_ref()
             .ok_or(Fail::Disconnect("request before NEGOTIATE"))
+    }
+
+    pub(crate) fn allocate_async_id(&mut self) -> u64 {
+        let id = self.next_async_id;
+        self.next_async_id += 1;
+        id
+    }
+
+    /// Grants the pending locks whose range is now free (and cancels those whose open is gone); returns the
+    /// response frames.
+    fn retry_pending_locks(&mut self) -> Result<Vec<Vec<u8>>, Disconnect> {
+        let mut frames = Vec::new();
+        let mut index = 0;
+        while index < self.pending_locks.len() {
+            let pending = &self.pending_locks[index];
+            let open_exists = self
+                .sessions
+                .get(&pending.session_id)
+                .and_then(|s| s.opens.get(&pending.file_id.volatile))
+                .is_some();
+            let status = if !open_exists {
+                NtStatus::CANCELLED
+            } else if self.locks.try_lock(
+                &pending.path,
+                crate::locks::Owner {
+                    connection: self.id,
+                    file: pending.file_id.volatile,
+                },
+                &[pending.range],
+            ) {
+                NtStatus::SUCCESS
+            } else {
+                index += 1;
+                continue;
+            };
+            let pending = self.pending_locks.remove(index);
+            debug!(async_id = pending.async_id, %status, "pending lock completed");
+            if let Some(frame) = self.complete_async(&pending, status)? {
+                frames.push(frame);
+            }
+        }
+        Ok(frames)
+    }
+
+    /// The final response of an asynchronous LOCK ([MS-SMB2] 3.3.4.2).
+    fn complete_async(&self, pending: &PendingLock, status: NtStatus) -> Result<Option<Vec<u8>>, Disconnect> {
+        let Some(session) = self.sessions.get(&pending.session_id) else {
+            return Ok(None);
+        };
+        let header = Header {
+            credit_charge: pending.credit_charge,
+            status,
+            command: Command::Lock as u16,
+            credits: 0,
+            flags: HeaderFlags::ASYNC_COMMAND,
+            next_command: 0,
+            message_id: pending.message_id,
+            async_id: pending.async_id,
+            tree_id: pending.tree_id,
+            session_id: pending.session_id,
+            signature: [0; 16],
+        };
+        let body = if status == NtStatus::SUCCESS {
+            ResponseBody::Lock
+        } else {
+            ResponseBody::Error(ErrorResponse::default())
+        };
+        let bytes = Message::response(header, body)
+            .encode()
+            .map_err(|_| Disconnect("failed to encode a response"))?;
+        let sign = (!pending.encrypted && session.is_valid() && (pending.signed || session.signing_required))
+            .then_some(pending.session_id);
+        let encrypted_session = pending.encrypted.then_some(pending.session_id);
+        self.seal(vec![Outgoing { bytes, sign }], encrypted_session).map(Some)
+    }
+
+    /// SMB2 CANCEL ([MS-SMB2] 3.3.5.16): completes the matching pending request with `STATUS_CANCELLED`.
+    fn cancel(&mut self, header: &Header, raw: &[u8]) -> Result<Option<Vec<u8>>, Disconnect> {
+        if header.flags.contains(HeaderFlags::SIGNED)
+            && let Some(keys) = self.sessions.get(&header.session_id).and_then(|s| s.keys.as_ref())
+            && !keys.signer.verify(raw)
+        {
+            warn!(session_id = header.session_id, "bad signature on CANCEL");
+            return Ok(None);
+        }
+        let position = self.pending_locks.iter().position(|p| {
+            p.session_id == header.session_id
+                && if header.is_async() {
+                    p.async_id == header.async_id
+                } else {
+                    p.message_id == header.message_id
+                }
+        });
+        let Some(position) = position else {
+            debug!(
+                message_id = header.message_id,
+                async_id = header.async_id,
+                "nothing to cancel"
+            );
+            return Ok(None);
+        };
+        let pending = self.pending_locks.remove(position);
+        debug!(async_id = pending.async_id, "lock cancelled");
+        self.complete_async(&pending, NtStatus::CANCELLED)
     }
 
     pub(crate) fn allocate_session_id(&mut self) -> u64 {
@@ -240,6 +447,14 @@ impl Connection {
         };
 
         let messages = split_compound(&plain).map_err(|_| Disconnect("malformed compound"))?;
+        // CANCEL is answered (if at all) by the response of the request it cancels.
+        if let [message] = messages.as_slice()
+            && let Ok(header) = Header::decode(&mut ironsmb_core::ReadCursor::new(message))
+            && header.command() == Some(Command::Cancel)
+        {
+            return self.cancel(&header, message);
+        }
+        self.in_compound = messages.len() > 1;
         let mut state = CompoundState::default();
         let mut outgoing = Vec::with_capacity(messages.len());
         for message in messages {
@@ -384,6 +599,10 @@ impl Connection {
         if header.flags.contains(HeaderFlags::PRIORITY_MASK) {
             response_header.flags |= header.flags & HeaderFlags::PRIORITY_MASK;
         }
+        if let Some(async_id) = reply.async_id {
+            response_header.flags |= HeaderFlags::ASYNC_COMMAND;
+            response_header.async_id = async_id;
+        }
         state.session_id = response_header.session_id;
         state.tree_id = response_header.tree_id;
         if let Some(file_id) = reply.file_id {
@@ -397,7 +616,8 @@ impl Connection {
 
         self.after_response(command, reply.status, session_id, raw, &bytes);
 
-        let sign = if encrypted {
+        // Interim responses are not signed ([MS-SMB2] 3.3.4.1.1).
+        let sign = if encrypted || reply.async_id.is_some() {
             None
         } else {
             let session = self.sessions.get(&session_id).filter(|s| s.keys.is_some());
@@ -433,7 +653,10 @@ impl Connection {
                 self.preauth.update(bytes);
             }
             Some(Command::SessionSetup) if status == NtStatus::MORE_PROCESSING_REQUIRED => {
-                if let Some(session) = self.sessions.get_mut(&session_id) {
+                // Not for a reauthentication: the keys are already derived.
+                if let Some(session) = self.sessions.get_mut(&session_id)
+                    && session.keys.is_none()
+                {
                     session.preauth.update(bytes);
                 }
             }
@@ -465,13 +688,24 @@ impl Connection {
                 warn!(session_id = header.session_id, "bad signature");
                 return Err(NtStatus::ACCESS_DENIED.into());
             }
-            if needs_session && session.is_valid() && !encrypted {
+            if (needs_session || session.is_reauthenticating()) && session.keys.is_some() && !encrypted {
                 if session.encrypt_data {
                     return Err(NtStatus::ACCESS_DENIED.into());
                 }
                 if session.signing_required && !signed {
                     return Err(NtStatus::ACCESS_DENIED.into());
                 }
+            }
+            // [MS-SMB2] 3.3.5.2.9: an expired session only accepts LOGOFF, CLOSE and LOCK (and reauthentication).
+            if session.is_valid()
+                && session.is_expired()
+                && !matches!(
+                    body,
+                    RequestBody::Logoff | RequestBody::Close(_) | RequestBody::Lock(_) | RequestBody::SessionSetup(_)
+                )
+            {
+                debug!(session_id = header.session_id, "session expired");
+                return Err(NtStatus::NETWORK_SESSION_EXPIRED.into());
             }
         }
 
@@ -508,7 +742,9 @@ impl Connection {
             RequestBody::Logoff => self.logoff(sid),
             RequestBody::TreeConnect(request) => self.tree_connect(sid, &request),
             RequestBody::TreeDisconnect => self.tree_disconnect(sid, tid),
-            RequestBody::Create(request) => self.create(sid, tid, &request),
+            RequestBody::Create(request) => {
+                self.create(sid, tid, &request, header.flags.contains(HeaderFlags::DFS_OPERATIONS))
+            }
             RequestBody::Close(request) => self.close(sid, tid, file_id(request.file_id), request.flags),
             RequestBody::Flush(request) => self.flush(sid, tid, file_id(request.file_id)),
             RequestBody::Read(mut request) => {
@@ -519,9 +755,9 @@ impl Connection {
                 request.file_id = file_id(request.file_id);
                 self.write(sid, tid, &request)
             }
-            RequestBody::Lock(request) => {
-                self.open(sid, tid, file_id(request.file_id))?;
-                Ok(Reply::ok(ResponseBody::Lock))
+            RequestBody::Lock(mut request) => {
+                request.file_id = file_id(request.file_id);
+                self.lock(header, encrypted, &request)
             }
             RequestBody::Ioctl(mut request) => {
                 request.file_id = file_id(request.file_id);

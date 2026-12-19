@@ -11,6 +11,7 @@ use tracing::{debug, warn};
 
 use crate::config::ServerConfig;
 use crate::connection::serve;
+use crate::locks::LockTable;
 
 /// An SMB server bound to a TCP address.
 pub struct Server {
@@ -59,6 +60,8 @@ impl Server {
     async fn run_until(self, mut shutdown: oneshot::Receiver<()>) -> io::Result<()> {
         // Dropping the set aborts the connections when the server stops.
         let mut connections = JoinSet::new();
+        let locks = Arc::new(LockTable::default());
+        let mut next_connection = 0u64;
         loop {
             tokio::select! {
                 _ = &mut shutdown => return Ok(()),
@@ -67,8 +70,11 @@ impl Server {
                     let _ = stream.set_nodelay(true);
                     debug!(%peer, "connection accepted");
                     let config = Arc::clone(&self.config);
+                    let locks = Arc::clone(&locks);
+                    next_connection += 1;
+                    let id = next_connection;
                     connections.spawn(async move {
-                        if let Err(error) = serve(stream, config).await {
+                        if let Err(error) = serve(stream, config, locks, id).await {
                             debug!(%peer, %error, "connection ended");
                         }
                     });

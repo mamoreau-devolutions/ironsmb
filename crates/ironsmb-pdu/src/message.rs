@@ -264,6 +264,20 @@ impl<B> Message<B> {
     }
 }
 
+impl RequestBody {
+    /// Encodes a request made of `header` and this body, with a zero signature. The header's command is taken
+    /// from the body; the body is borrowed, so a request can be encoded again (to retry it).
+    pub fn encode_request(&self, header: &Header) -> EncodeResult<Vec<u8>> {
+        let mut header = header.clone();
+        header.command = self.command() as u16;
+        header.flags.remove(HeaderFlags::SERVER_TO_REDIR);
+        let mut dst = WriteBuf::with_capacity(HEADER_SIZE + 128);
+        header.encode(&mut dst);
+        self.encode(&mut dst)?;
+        Ok(dst.into_inner())
+    }
+}
+
 impl Message<RequestBody> {
     /// Builds a request; the header's command is taken from the body.
     pub fn request(mut header: Header, body: RequestBody) -> Self {
@@ -274,10 +288,7 @@ impl Message<RequestBody> {
 
     /// Encodes the message with a zero signature.
     pub fn encode(&self) -> EncodeResult<Vec<u8>> {
-        let mut dst = WriteBuf::with_capacity(HEADER_SIZE + 128);
-        self.header.encode(&mut dst);
-        self.body.encode(&mut dst)?;
-        Ok(dst.into_inner())
+        self.body.encode_request(&self.header)
     }
 
     /// Decodes one request (not a compound chain: see [`split_compound`](crate::split_compound)).

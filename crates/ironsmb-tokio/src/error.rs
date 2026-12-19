@@ -32,6 +32,8 @@ pub enum Error {
     Timeout,
     /// The caller passed an invalid argument.
     InvalidInput(String),
+    /// A remote procedure call over a named pipe failed: an RPC fault or a non-zero Win32 result.
+    Rpc { operation: &'static str, code: u32 },
 }
 
 impl Error {
@@ -70,6 +72,7 @@ impl fmt::Display for Error {
             Self::Closed(reason) => write!(f, "connection closed: {reason}"),
             Self::Timeout => f.write_str("request timed out"),
             Self::InvalidInput(reason) => write!(f, "invalid input: {reason}"),
+            Self::Rpc { operation, code } => write!(f, "{operation} failed: 0x{code:08X}"),
         }
     }
 }

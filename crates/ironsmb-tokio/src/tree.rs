@@ -8,7 +8,8 @@ use ironsmb_pdu::fscc::{
     FsInformationClass, ImpersonationLevel, InfoType, OplockLevel, ShareAccess,
 };
 use ironsmb_pdu::{
-    Command, CreateRequest, RequestBody, ResponseBody, ShareCapabilities, ShareFlags, ShareType, TreeConnectResponse,
+    Command, CreateRequest, HeaderFlags, RequestBody, ResponseBody, ShareCapabilities, ShareFlags, ShareType,
+    TreeConnectResponse,
 };
 
 use crate::client::Session;
@@ -182,16 +183,22 @@ impl Tree {
         self.inner.response.maximal_access
     }
 
+    /// `true` for a DFS share: paths are sent as `server\\share\\path` with `SMB2_FLAGS_DFS_OPERATIONS`
+    /// ([MS-SMB2] 3.2.4.3), and the server answers `STATUS_PATH_NOT_COVERED` for paths under a DFS link
+    /// (see [`DfsResolver`](crate::DfsResolver)).
+    pub fn is_dfs(&self) -> bool {
+        self.inner.response.capabilities.contains(ShareCapabilities::DFS)
+    }
+
     /// `true` when messages on this share are encrypted (by the share or the session).
     pub fn is_encrypted(&self) -> bool {
         self.inner.encrypt || self.session.is_encrypted()
     }
 
     pub(crate) async fn send(&self, body: RequestBody, payload_size: usize) -> Result<crate::connection::Response> {
-        let request = self
-            .session
-            .request(body, self.inner.tree_id, self.inner.encrypt, payload_size);
-        self.session.client().connection().send(request).await
+        self.session
+            .send(body, self.inner.tree_id, self.inner.encrypt, payload_size)
+            .await
     }
 
     /// Opens a file or directory (`path` is relative to the share; `/` and `\` are accepted).
@@ -205,11 +212,32 @@ impl Tree {
             share_access: options.share,
             create_disposition: options.disposition,
             create_options: options.options,
-            name,
+            name: if self.is_dfs() {
+                let prefix = self.inner.path.trim_start_matches('\\');
+                if name.is_empty() {
+                    prefix.to_owned()
+                } else {
+                    format!("{prefix}\\{name}")
+                }
+            } else {
+                name
+            },
             contexts: Vec::new(),
         };
+        let flags = if self.is_dfs() {
+            HeaderFlags::DFS_OPERATIONS
+        } else {
+            HeaderFlags::empty()
+        };
         let response = self
-            .send(RequestBody::Create(request), 0)
+            .session
+            .send_with_flags(
+                RequestBody::Create(request),
+                self.inner.tree_id,
+                self.inner.encrypt,
+                0,
+                flags,
+            )
             .await?
             .check(Command::Create)?;
         let ResponseBody::Create(body) = response.body else {

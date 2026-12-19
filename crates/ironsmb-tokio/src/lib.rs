@@ -2,17 +2,21 @@
 
 mod client;
 mod connection;
+mod dfs;
 mod error;
 mod file;
+mod rpc;
 mod transport;
 mod tree;
 
 pub use client::{Client, Session};
+pub use dfs::{DfsResolver, ResolvedPath};
 pub use error::{Error, Result};
 pub use file::{DirectoryEntry, File, Metadata};
 pub use ironsmb_connector as connector;
 pub use ironsmb_connector::{ClientConfig, ConnectionInfo, Credentials, EncryptionMode, SessionInfo, UncPath};
 pub use ironsmb_pdu as pdu;
+pub use ironsmb_pdu::rpc::ShareInfo1;
 pub use tree::{OpenOptions, Tree};
 
 /// Connects to `\\server\share` (or `smb://server/share`), authenticates and connects to the share.

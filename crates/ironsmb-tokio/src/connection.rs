@@ -1,6 +1,7 @@
 //! A multiplexed SMB2 connection: requests from many tasks share one transport, responses are matched by
 //! message id ([MS-SMB2] 3.2.4.1, 3.2.5.1).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -59,30 +60,36 @@ impl Response {
 
 /// How to send one request.
 pub(crate) struct Request<'a> {
-    pub(crate) body: RequestBody,
+    /// Borrowed when the caller may send the request again (after reauthenticating).
+    pub(crate) body: Cow<'a, RequestBody>,
     pub(crate) session_id: u64,
     pub(crate) tree_id: u32,
     pub(crate) session: Option<&'a SessionCrypto>,
     pub(crate) encrypt: bool,
     /// Largest of the request payload and the expected response payload, for the credit charge.
     pub(crate) payload_size: usize,
+    /// Extra header flags (`SMB2_FLAGS_DFS_OPERATIONS`).
+    pub(crate) flags: HeaderFlags,
 }
 
 impl Request<'_> {
     pub(crate) fn new(body: RequestBody) -> Self {
         Self {
-            body,
+            body: Cow::Owned(body),
             session_id: 0,
             tree_id: 0,
             session: None,
             encrypt: false,
             payload_size: 0,
+            flags: HeaderFlags::empty(),
         }
     }
 }
 
 struct Pending {
     tx: oneshot::Sender<Result<Response>>,
+    /// `AsyncId` from an interim response, which a CANCEL must use.
+    async_id: Option<u64>,
 }
 
 struct State {
@@ -196,7 +203,16 @@ impl Connection {
     /// preauthentication integrity hash.
     pub(crate) async fn send_inspect(&self, request: Request<'_>, sent: impl FnOnce(&[u8])) -> Result<Response> {
         let encrypt = request.encrypt;
-        let rx = self.write_request(request, sent).await?;
+        let session_id = request.session_id;
+        let (message_id, rx) = self.write_request(request, sent).await?;
+        // Dropping this future (or timing out) before the response arrives cancels the request on the server.
+        let mut guard = CancelOnDrop {
+            connection: self.clone(),
+            message_id,
+            session_id,
+            encrypt,
+            armed: true,
+        };
         let timeout = *self
             .inner
             .request_timeout
@@ -206,6 +222,7 @@ impl Connection {
             Some(t) => tokio::time::timeout(t, rx).await.map_err(|_| Error::Timeout)?,
             None => rx.await,
         };
+        guard.armed = false;
         let response = result.map_err(|_| Error::Closed(self.inner.closed_reason()))??;
         if encrypt && !response.encrypted {
             return Err(Error::protocol("the response to an encrypted request is not encrypted"));
@@ -217,7 +234,7 @@ impl Connection {
         &self,
         request: Request<'_>,
         sent: impl FnOnce(&[u8]),
-    ) -> Result<oneshot::Receiver<Result<Response>>> {
+    ) -> Result<(u64, oneshot::Receiver<Result<Response>>)> {
         let large_mtu = self.inner.large_mtu.load(std::sync::atomic::Ordering::Relaxed);
         let charge = if large_mtu {
             u16::try_from(request.payload_size.saturating_sub(1) / CREDIT_UNIT + 1).unwrap_or(u16::MAX)
@@ -239,7 +256,7 @@ impl Connection {
                     let message_id = state.next_message_id;
                     state.next_message_id += u64::from(charge);
                     let (tx, rx) = oneshot::channel();
-                    state.pending.insert(message_id, Pending { tx });
+                    state.pending.insert(message_id, Pending { tx, async_id: None });
                     // Ask for what this request consumes, plus enough to reach the target balance.
                     let wanted = u32::from(charge) + TARGET_CREDITS.saturating_sub(state.credits).max(EXTRA_CREDITS);
                     break (message_id, rx, u16::try_from(wanted).unwrap_or(u16::MAX));
@@ -263,7 +280,57 @@ impl Connection {
             self.inner.lock_state().pending.remove(&message_id);
             return Err(e);
         }
-        Ok(rx)
+        Ok((message_id, rx))
+    }
+
+    /// Sends SMB2 CANCEL for an outstanding request ([MS-SMB2] 3.2.4.24): with the `AsyncId` of its interim
+    /// response when there was one, else with its `MessageId`. CANCEL consumes no credit and gets no response.
+    pub(crate) async fn cancel(&self, message_id: u64, session_id: u64, encrypt: bool) -> Result<()> {
+        let mut writer = self.inner.writer.lock().await;
+        let (async_id, session) = {
+            let state = self.inner.lock_state();
+            if state.closed.is_some() {
+                return Ok(());
+            }
+            let Some(pending) = state.pending.get(&message_id) else {
+                // Already answered.
+                return Ok(());
+            };
+            (pending.async_id, state.sessions.get(&session_id).cloned())
+        };
+        let mut header = Header::new(Command::Cancel);
+        header.session_id = session_id;
+        // The MessageId of the request in both cases; it consumes no sequence number.
+        header.message_id = message_id;
+        if let Some(async_id) = async_id {
+            header.flags |= HeaderFlags::ASYNC_COMMAND;
+            header.async_id = async_id;
+        }
+        let encryption = if encrypt {
+            session.as_ref().and_then(|s| s.encryption.clone())
+        } else {
+            None
+        };
+        let signer = match (&encryption, &session) {
+            (None, Some(s)) => s.signer.clone(),
+            _ => None,
+        };
+        if signer.is_some() {
+            header.flags |= HeaderFlags::SIGNED;
+        }
+        let mut message = RequestBody::Cancel.encode_request(&header)?;
+        if let Some(signer) = signer {
+            signer.sign(&mut message)?;
+        }
+        tracing::debug!(message_id, ?async_id, "cancel");
+        let frame = match encryption {
+            Some(key) => key.encrypt(session_id, &message)?,
+            None => message,
+        };
+        write_frame(&mut **writer, &frame).await.map_err(|e| {
+            self.inner.close(format!("write failed: {e}"));
+            Error::Io(e)
+        })
     }
 
     async fn encode_and_write(
@@ -286,6 +353,7 @@ impl Connection {
         header.credits = credit_request;
         header.session_id = request.session_id;
         header.tree_id = request.tree_id;
+        header.flags |= request.flags;
 
         let session = request.session;
         let encryption = if request.encrypt {
@@ -305,7 +373,7 @@ impl Connection {
             header.flags |= HeaderFlags::SIGNED;
         }
 
-        let mut message = Message::request(header, request.body).encode()?;
+        let mut message = request.body.encode_request(&header)?;
         if let Some(signer) = signer {
             signer.sign(&mut message)?;
         }
@@ -325,6 +393,33 @@ impl Connection {
             self.inner.close(format!("write failed: {e}"));
             Error::Io(e)
         })
+    }
+}
+
+/// Cancels a request whose response is no longer awaited.
+struct CancelOnDrop {
+    connection: Connection,
+    message_id: u64,
+    session_id: u64,
+    encrypt: bool,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let connection = self.connection.clone();
+        let (message_id, session_id, encrypt) = (self.message_id, self.session_id, self.encrypt);
+        runtime.spawn(async move {
+            if let Err(error) = connection.cancel(message_id, session_id, encrypt).await {
+                tracing::debug!(%error, message_id, "cancel failed");
+            }
+        });
     }
 }
 
@@ -415,6 +510,9 @@ impl Inner {
                     header.status,
                     NtStatus::PENDING | NtStatus::USER_SESSION_DELETED | NtStatus::NETWORK_SESSION_EXPIRED
                 )
+                // Intermediate responses of a reauthentication are not signed.
+                && !(header.command == Command::SessionSetup as u16
+                    && header.status == NtStatus::MORE_PROCESSING_REQUIRED)
             {
                 Some(String::from("unsigned response on a session that requires signing"))
             } else {
@@ -427,6 +525,9 @@ impl Inner {
             let mut state = self.lock_state();
             state.credits = state.credits.saturating_add(u32::from(header.credits));
             if interim {
+                if let Some(pending) = state.pending.get_mut(&header.message_id) {
+                    pending.async_id = Some(header.async_id);
+                }
                 None
             } else {
                 state.pending.remove(&header.message_id)

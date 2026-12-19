@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use ironsmb_crypto::{Cipher, SigningAlgorithm};
 use ironsmb_pdu::Dialect;
@@ -53,6 +54,21 @@ pub struct Share {
     pub encrypt: bool,
     /// Rejects writes with `STATUS_ACCESS_DENIED`.
     pub read_only: bool,
+    /// Description returned by share enumeration.
+    pub remark: String,
+    /// Makes the share a DFS root ([MS-DFSC]), even without links.
+    pub dfs_root: bool,
+    /// DFS links of a DFS root share.
+    pub dfs_links: Vec<DfsLink>,
+}
+
+/// A DFS link: a path of a DFS root share whose content lives elsewhere.
+#[derive(Debug, Clone)]
+pub struct DfsLink {
+    /// Path inside the share, `\`-separated.
+    pub path: String,
+    /// Targets, such as `\\server\share\dir`, in order of preference.
+    pub targets: Vec<String>,
 }
 
 impl Share {
@@ -62,7 +78,56 @@ impl Share {
             path: path.into(),
             encrypt: false,
             read_only: false,
+            remark: String::new(),
+            dfs_root: false,
+            dfs_links: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_remark(mut self, remark: impl Into<String>) -> Self {
+        self.remark = remark.into();
+        self
+    }
+
+    /// Makes the share a DFS root.
+    #[must_use]
+    pub fn dfs_root(mut self) -> Self {
+        self.dfs_root = true;
+        self
+    }
+
+    /// Adds a DFS link (and makes the share a DFS root): requests for `path` and below get
+    /// `STATUS_PATH_NOT_COVERED`, and referrals send the client to `targets` (`\\server\share[\path]`).
+    #[must_use]
+    pub fn with_dfs_link<T: Into<String>>(mut self, path: &str, targets: impl IntoIterator<Item = T>) -> Self {
+        let path = path
+            .split(['\\', '/'])
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>()
+            .join("\\");
+        let targets = targets
+            .into_iter()
+            .map(|t| format!("\\{}", t.into().trim_start_matches(['\\', '/']).replace('/', "\\")))
+            .collect();
+        self.dfs_links.push(DfsLink { path, targets });
+        self.dfs_root = true;
+        self
+    }
+
+    /// `true` for a DFS root share.
+    pub fn is_dfs(&self) -> bool {
+        self.dfs_root
+    }
+
+    /// The link that covers the path made of `components`, with the number of components it spans.
+    pub(crate) fn find_link(&self, components: &[&str]) -> Option<(&DfsLink, usize)> {
+        self.dfs_links.iter().find_map(|link| {
+            let parts: Vec<&str> = link.path.split('\\').collect();
+            let covered =
+                parts.len() <= components.len() && parts.iter().zip(components).all(|(a, b)| a.eq_ignore_ascii_case(b));
+            covered.then_some((link, parts.len()))
+        })
     }
 
     #[must_use]
@@ -98,6 +163,10 @@ pub struct ServerConfig {
     pub large_mtu: bool,
     /// Largest read, write and transaction, when large MTU is granted.
     pub max_io_size: u32,
+    /// How long a session stays valid after it authenticates. Requests on an expired session fail with
+    /// `STATUS_NETWORK_SESSION_EXPIRED` until the client reauthenticates ([MS-SMB2] 3.3.5.2.9). `None` (the
+    /// default) never expires sessions.
+    pub session_lifetime: Option<Duration>,
     pub users: Vec<User>,
     pub shares: Vec<Share>,
 }
@@ -121,6 +190,7 @@ impl Default for ServerConfig {
             ],
             large_mtu: true,
             max_io_size: 8 * 1024 * 1024,
+            session_lifetime: None,
             users: Vec::new(),
             shares: Vec::new(),
         }

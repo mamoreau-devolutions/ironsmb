@@ -1,20 +1,23 @@
 //! Connection establishment, sessions and tree connects.
 
+use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ironsmb_connector::{
     ClientConfig, ConnectionInfo, Credentials, KdcClient, Negotiator, SessionInfo, SessionSetup, SessionStep,
 };
+use ironsmb_pdu::dfs::{DfsReferralRequest, DfsReferralResponse};
 use ironsmb_pdu::fscc::fsctl;
 use ironsmb_pdu::{
-    Command, Dialect, FileId, IoctlFlags, IoctlRequest, NtStatus, RequestBody, ResponseBody, ShareFlags, ShareType,
-    TreeConnectRequest, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse,
+    Command, Dialect, FileId, HeaderFlags, IoctlFlags, IoctlRequest, NtStatus, RequestBody, ResponseBody, ShareFlags,
+    ShareType, TreeConnectRequest, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, ToSocketAddrs};
 
-use crate::connection::{Connection, Request, SessionCrypto};
+use crate::connection::{Connection, Request, Response, SessionCrypto};
 use crate::tree::Tree;
 use crate::{Error, Result};
 
@@ -100,34 +103,13 @@ impl Client {
         Ok(())
     }
 
-    /// Authenticates a new session.
+    /// Authenticates a new session. The session keeps the credentials, to reauthenticate when the server
+    /// reports that the session expired.
     pub async fn authenticate(&self, credentials: &Credentials) -> Result<Session> {
-        let mut setup = SessionSetup::new(&self.info, credentials, Arc::new(KdcClient))?;
-        let blocking = setup.may_block();
-
-        let (returned, first) = run_sspi(setup, blocking, |s| s.start()).await;
-        setup = returned;
-        let mut request = first?;
-        let info = loop {
-            let mut sent_bytes = Vec::new();
-            let response = self
-                .connection
-                .send_inspect(
-                    Request {
-                        session_id: setup.session_id(),
-                        ..Request::new(RequestBody::SessionSetup(request))
-                    },
-                    |bytes| sent_bytes = bytes.to_vec(),
-                )
-                .await?;
-            setup.request_sent(&sent_bytes);
-            let raw = response.raw;
-            let (returned, step) = run_sspi(setup, blocking, move |s| s.response_received(&raw)).await;
-            setup = returned;
-            match step? {
-                SessionStep::Send(next) => request = next,
-                SessionStep::Established(info) => break info,
-            }
+        let setup = SessionSetup::new(&self.info, credentials, Arc::new(KdcClient))?;
+        let info = match self.run_session_setup(setup, None, false).await? {
+            SessionStep::Established(info) => info,
+            _ => return Err(Error::protocol("SESSION_SETUP ended without a session")),
         };
 
         let crypto = Arc::new(SessionCrypto {
@@ -141,15 +123,52 @@ impl Client {
             client: self.clone(),
             crypto,
             info: Arc::new(info),
+            shared: Arc::new(SessionShared {
+                credentials: std::sync::Mutex::new(credentials.clone()),
+                gate: tokio::sync::RwLock::new(()),
+                generation: AtomicU64::new(0),
+            }),
         })
+    }
+
+    /// Runs a SESSION_SETUP exchange to its end. For a reauthentication, `crypto` signs or encrypts the requests.
+    async fn run_session_setup(
+        &self,
+        mut setup: SessionSetup,
+        crypto: Option<&SessionCrypto>,
+        encrypt: bool,
+    ) -> Result<SessionStep> {
+        let blocking = setup.may_block();
+        let (returned, first) = run_sspi(setup, blocking, |s| s.start()).await;
+        setup = returned;
+        let mut request = first?;
+        loop {
+            let mut sent_bytes = Vec::new();
+            let response = self
+                .connection
+                .send_inspect(
+                    Request {
+                        session_id: setup.session_id(),
+                        session: crypto,
+                        encrypt,
+                        ..Request::new(RequestBody::SessionSetup(request))
+                    },
+                    |bytes| sent_bytes = bytes.to_vec(),
+                )
+                .await?;
+            setup.request_sent(&sent_bytes);
+            let raw = response.raw;
+            let (returned, step) = run_sspi(setup, blocking, move |s| s.response_received(&raw)).await;
+            setup = returned;
+            match step? {
+                SessionStep::Send(next) => request = next,
+                done => return Ok(done),
+            }
+        }
     }
 
     pub(crate) fn limits(&self) -> Limits {
         self.limits
-    }
-
-    pub(crate) fn connection(&self) -> &Connection {
-        &self.connection
     }
 }
 
@@ -180,6 +199,18 @@ pub struct Session {
     client: Client,
     crypto: Arc<SessionCrypto>,
     info: Arc<SessionInfo>,
+    shared: Arc<SessionShared>,
+}
+
+/// State shared by the clones of a session.
+#[derive(Debug)]
+struct SessionShared {
+    credentials: std::sync::Mutex<Credentials>,
+    /// Requests take it shared; a reauthentication takes it exclusively, so that no request is sent while it
+    /// runs ([MS-SMB2] 3.2.4.2.3.1).
+    gate: tokio::sync::RwLock<()>,
+    /// Number of successful reauthentications.
+    generation: AtomicU64,
 }
 
 impl Session {
@@ -205,7 +236,120 @@ impl Session {
         self.info.keys.as_ref().map(|k| k.application_key.as_slice())
     }
 
-    pub(crate) fn request(&self, body: RequestBody, tree_id: u32, encrypt: bool, payload_size: usize) -> Request<'_> {
+    /// How many times the session was reauthenticated.
+    pub fn reauthentications(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
+    /// Reauthenticates the session with its credentials ([MS-SMB2] 3.2.4.2.3.1). Requests that fail with
+    /// `STATUS_NETWORK_SESSION_EXPIRED` do this by themselves, then are sent again.
+    pub async fn reauthenticate(&self) -> Result<()> {
+        self.reauthenticate_after(self.reauthentications(), true, None).await
+    }
+
+    /// Reauthenticates the session with other credentials of the same user (after a password change, say),
+    /// which later reauthentications use. The server rejects another user. A failed reauthentication ends
+    /// the session ([MS-SMB2] 3.2.5.1.9).
+    pub async fn reauthenticate_with(&self, credentials: &Credentials) -> Result<()> {
+        self.reauthenticate_after(self.reauthentications(), true, Some(credentials))
+            .await
+    }
+
+    /// Reauthenticates unless another task already did since `generation` (and `force` is false).
+    async fn reauthenticate_after(
+        &self,
+        generation: u64,
+        force: bool,
+        credentials: Option<&Credentials>,
+    ) -> Result<()> {
+        let _guard = self.shared.gate.write().await;
+        if !force && self.reauthentications() != generation {
+            return Ok(());
+        }
+        let credentials = match credentials {
+            Some(c) => c.clone(),
+            None => self
+                .shared
+                .credentials
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+        };
+        let setup = SessionSetup::reauthenticate(
+            &self.client.info,
+            &credentials,
+            Arc::new(KdcClient),
+            self.info.session_id,
+        )?;
+        let result = self
+            .client
+            .run_session_setup(setup, Some(&self.crypto), self.info.encrypt_data)
+            .await;
+        match result {
+            Ok(SessionStep::Reauthenticated) => {
+                *self
+                    .shared
+                    .credentials
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = credentials;
+                self.shared.generation.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            Ok(_) => Err(Error::protocol("unexpected end of the reauthentication")),
+            Err(error) => {
+                // The server removed the session.
+                self.client.connection.unregister_session(self.info.session_id);
+                Err(error)
+            }
+        }
+    }
+
+    /// Sends a request of this session; after `STATUS_NETWORK_SESSION_EXPIRED`, reauthenticates and sends it
+    /// again ([MS-SMB2] 3.2.5.1.9).
+    pub(crate) async fn send(
+        &self,
+        body: RequestBody,
+        tree_id: u32,
+        encrypt: bool,
+        payload_size: usize,
+    ) -> Result<Response> {
+        self.send_with_flags(body, tree_id, encrypt, payload_size, HeaderFlags::empty())
+            .await
+    }
+
+    /// Like [`Session::send`], with extra header flags.
+    pub(crate) async fn send_with_flags(
+        &self,
+        body: RequestBody,
+        tree_id: u32,
+        encrypt: bool,
+        payload_size: usize,
+        flags: HeaderFlags,
+    ) -> Result<Response> {
+        let gate = self.shared.gate.read().await;
+        let generation = self.reauthentications();
+        let mut request = self.request(Cow::Borrowed(&body), tree_id, encrypt, payload_size);
+        request.flags = flags;
+        let response = self.client.connection.send(request).await?;
+        drop(gate);
+        if response.header.status != NtStatus::NETWORK_SESSION_EXPIRED {
+            return Ok(response);
+        }
+        tracing::debug!(session_id = self.info.session_id, "session expired, reauthenticating");
+        self.reauthenticate_after(generation, false, None).await?;
+        let _gate = self.shared.gate.read().await;
+        let mut request = self.request(Cow::Owned(body), tree_id, encrypt, payload_size);
+        request.flags = flags;
+        self.client.connection.send(request).await
+    }
+
+    fn request<'a>(
+        &'a self,
+        body: Cow<'a, RequestBody>,
+        tree_id: u32,
+        encrypt: bool,
+        payload_size: usize,
+    ) -> Request<'a> {
         Request {
             body,
             session_id: self.info.session_id,
@@ -213,6 +357,34 @@ impl Session {
             session: Some(&self.crypto),
             encrypt: encrypt || self.info.encrypt_data,
             payload_size,
+            flags: HeaderFlags::empty(),
+        }
+    }
+
+    /// Asks the server for a DFS referral ([MS-DFSC] 3.1.4.2) for `path` (`\\server\share\path`, or with one
+    /// leading backslash), over `IPC$`.
+    pub async fn dfs_referral(&self, path: &str) -> Result<DfsReferralResponse> {
+        let request_file_name = format!("\\{}", path.trim_start_matches(['\\', '/']).replace('/', "\\"));
+        let ipc = self.tree_connect("IPC$").await?;
+        let max_output = self.client.limits.max_transact.min(65535);
+        let body = RequestBody::Ioctl(IoctlRequest {
+            ctl_code: fsctl::DFS_GET_REFERRALS,
+            file_id: FileId::RELATED,
+            input: DfsReferralRequest::new(request_file_name).encode(),
+            max_input_response: 0,
+            max_output_response: max_output,
+            flags: IoctlFlags::IS_FSCTL,
+        });
+        let result = self
+            .send(body, ipc.tree_id(), ipc.is_encrypted(), max_output as usize)
+            .await
+            .and_then(|r| r.check(Command::Ioctl));
+        if let Err(error) = ipc.disconnect().await {
+            tracing::debug!(%error, "IPC$ disconnect failed");
+        }
+        match result?.body {
+            ResponseBody::Ioctl(body) => Ok(DfsReferralResponse::decode(&body.output)?),
+            _ => Err(Error::protocol("unexpected IOCTL response")),
         }
     }
 
@@ -227,21 +399,11 @@ impl Session {
                 share.trim_start_matches(['\\', '/'])
             )
         };
-        let request = self.request(
-            RequestBody::TreeConnect(TreeConnectRequest {
-                flags: 0,
-                path: path.clone(),
-            }),
-            0,
-            false,
-            0,
-        );
-        let response = self
-            .client
-            .connection
-            .send(request)
-            .await?
-            .check(Command::TreeConnect)?;
+        let body = RequestBody::TreeConnect(TreeConnectRequest {
+            flags: 0,
+            path: path.clone(),
+        });
+        let response = self.send(body, 0, false, 0).await?.check(Command::TreeConnect)?;
         let ResponseBody::TreeConnect(body) = response.body else {
             return Err(Error::protocol("unexpected TREE_CONNECT response"));
         };
@@ -272,22 +434,16 @@ impl Session {
             dialects: info.offered_dialects.clone(),
         }
         .encode()?;
-        let request = self.request(
-            RequestBody::Ioctl(IoctlRequest {
-                ctl_code: fsctl::VALIDATE_NEGOTIATE_INFO,
-                file_id: FileId::RELATED,
-                input,
-                max_input_response: 0,
-                max_output_response: 24,
-                flags: IoctlFlags::IS_FSCTL,
-            }),
-            tree.tree_id(),
-            tree.is_encrypted(),
-            0,
-        );
-        let response = self.client.connection.send(request).await?;
-        let signed_or_encrypted =
-            response.encrypted || response.header.flags.contains(ironsmb_pdu::HeaderFlags::SIGNED);
+        let body = RequestBody::Ioctl(IoctlRequest {
+            ctl_code: fsctl::VALIDATE_NEGOTIATE_INFO,
+            file_id: FileId::RELATED,
+            input,
+            max_input_response: 0,
+            max_output_response: 24,
+            flags: IoctlFlags::IS_FSCTL,
+        });
+        let response = self.send(body, tree.tree_id(), tree.is_encrypted(), 0).await?;
+        let signed_or_encrypted = response.encrypted || response.header.flags.contains(HeaderFlags::SIGNED);
         match response.body {
             ResponseBody::Ioctl(body) => {
                 if !signed_or_encrypted {
@@ -324,7 +480,7 @@ impl Session {
 
     /// Logs the session off.
     pub async fn logoff(self) -> Result<()> {
-        let request = self.request(RequestBody::Logoff, 0, false, 0);
+        let request = self.request(Cow::Owned(RequestBody::Logoff), 0, false, 0);
         let result = self.client.connection.send(request).await;
         self.client.connection.unregister_session(self.info.session_id);
         result?.check(Command::Logoff)?;

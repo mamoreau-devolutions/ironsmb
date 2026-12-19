@@ -4,28 +4,38 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::sync::Arc;
+use std::time::Instant;
 
 use ironsmb_core::{ReadCursor, WriteBuf};
 use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, SigningAlgorithm};
+use ironsmb_pdu::dfs::{
+    self, DfsReferral, DfsReferralRequest, DfsReferralResponse, ReferralEntryFlags, ReferralHeaderFlags,
+};
 use ironsmb_pdu::fscc::{
-    AccessMask, CreateAction, CreateDisposition, CreateOptions, DirectoryEntry, FileAllInformation,
+    AccessMask, CreateAction, CreateDisposition, CreateOptions, DirectoryEntry, FileAllInformation, FileAttributes,
     FileFsAttributeInformation, FileFsFullSizeInformation, FileFsSizeInformation, FileFsVolumeInformation,
     FileInformationClass, FileRenameInformation, FileTime, FsInformationClass, InfoType, OplockLevel, fsctl,
 };
+use ironsmb_pdu::rpc::{self, ShareInfo1};
 use ironsmb_pdu::{
     Capabilities, CipherId, CloseFlags, CloseResponse, CreateContext, CreateRequest, CreateResponse,
-    CreateResponseFlags, Dialect, FileId, HashAlgorithm, IoctlRequest, IoctlResponse, NegotiateContext,
-    NegotiateRequest, NegotiateResponse, NtStatus, OutputBufferResponse, QueryDirectoryFlags, QueryDirectoryRequest,
-    QueryInfoRequest, ReadRequest, ReadResponse, ResponseBody, SecurityMode, SessionFlags, SessionSetupFlags,
-    SessionSetupRequest, SessionSetupResponse, SetInfoRequest, ShareCapabilities, ShareFlags, ShareType,
-    TreeConnectRequest, TreeConnectResponse, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse, WriteRequest,
-    WriteResponse, find_create_context,
+    CreateResponseFlags, Dialect, ErrorResponse, FileId, HashAlgorithm, Header, HeaderFlags, IoctlRequest,
+    IoctlResponse, LockFlags, LockRequest, NegotiateContext, NegotiateRequest, NegotiateResponse, NtStatus,
+    OutputBufferResponse, QueryDirectoryFlags, QueryDirectoryRequest, QueryInfoRequest, ReadRequest, ReadResponse,
+    ResponseBody, SecurityMode, SessionFlags, SessionSetupFlags, SessionSetupRequest, SessionSetupResponse,
+    SetInfoRequest, ShareCapabilities, ShareFlags, ShareType, TreeConnectRequest, TreeConnectResponse,
+    ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse, WriteRequest, WriteResponse, find_create_context,
 };
 use tracing::{debug, info};
 
 use crate::auth::{Acceptor, AuthStep};
-use crate::connection::{Connection, Fail, HandlerResult, Negotiated, Open, Reply, Search, Session, TreeConnect};
+use crate::config::Share;
+use crate::connection::{
+    Connection, Fail, HandlerResult, Negotiated, Open, PendingLock, Reply, Search, Session, TreeConnect,
+};
 use crate::fs::{self as sfs, Attributes, CLUSTER_SIZE, status_from_io};
+use crate::locks::{LockTable, Owner, Range};
+use crate::pipe::{self, SrvsvcPipe};
 
 /// Capacity reported for every share, in allocation units.
 const TOTAL_UNITS: u64 = 1 << 28;
@@ -90,6 +100,9 @@ impl Connection {
         let mut capabilities = Capabilities::empty();
         if large_mtu {
             capabilities |= Capabilities::LARGE_MTU;
+        }
+        if config.shares.iter().any(Share::is_dfs) {
+            capabilities |= Capabilities::DFS;
         }
 
         let mut cipher = None;
@@ -177,7 +190,7 @@ impl Connection {
     pub(crate) fn session_setup(
         &mut self,
         raw: &[u8],
-        header: &ironsmb_pdu::Header,
+        header: &Header,
         request: &SessionSetupRequest,
     ) -> HandlerResult {
         let negotiated = self.negotiated()?;
@@ -206,21 +219,32 @@ impl Connection {
                     trees: HashMap::new(),
                     next_tree_id: 1,
                     opens: HashMap::new(),
+                    expires_at: None,
                 },
             );
             id
         } else {
-            match self.sessions.get(&header.session_id) {
+            match self.sessions.get_mut(&header.session_id) {
                 Some(session) if session.acceptor.is_some() => header.session_id,
-                // Reauthentication is not supported.
-                Some(_) => return Err(NtStatus::REQUEST_NOT_ACCEPTED.into()),
+                // [MS-SMB2] 3.3.5.5.2: reauthentication of an established (or expired) session; the session
+                // keeps its keys.
+                Some(session) => {
+                    let acceptor = Acceptor::new(&self.config).map_err(|e| {
+                        debug!(%e, "failed to create the security context");
+                        NtStatus::INSUFFICIENT_RESOURCES
+                    })?;
+                    debug!(session_id = header.session_id, "reauthentication");
+                    session.acceptor = Some(acceptor);
+                    header.session_id
+                }
                 None => return Err(NtStatus::USER_SESSION_DELETED.into()),
             }
         };
 
         let config = Arc::clone(&self.config);
         let session = self.session(session_id)?;
-        if dialect == Dialect::SMB_3_1_1 {
+        let reauthentication = session.keys.is_some();
+        if dialect == Dialect::SMB_3_1_1 && !reauthentication {
             session.preauth.update(raw);
         }
         let Some(acceptor) = session.acceptor.as_mut() else {
@@ -236,6 +260,32 @@ impl Connection {
                     security_buffer: token,
                 }),
             ),
+            Ok(AuthStep::Done {
+                token,
+                user,
+                session_key,
+            }) if reauthentication => {
+                // The same user must reauthenticate; the keys stay those of the first authentication.
+                if !user.eq_ignore_ascii_case(&session.user) || config.find_user(&user).is_none() {
+                    debug!(user, session_user = session.user, "reauthentication rejected");
+                    self.remove_session(session_id);
+                    return Err(NtStatus::ACCESS_DENIED.into());
+                }
+                drop(session_key);
+                session.acceptor = None;
+                session.expires_at = config.session_lifetime.map(|d| Instant::now() + d);
+                info!(user, session_id, "session reauthenticated");
+                let mut flags = SessionFlags::empty();
+                if session.encrypt_data {
+                    flags |= SessionFlags::ENCRYPT_DATA;
+                }
+                let mut reply = Reply::ok(ResponseBody::SessionSetup(SessionSetupResponse {
+                    session_flags: flags,
+                    security_buffer: token,
+                }));
+                reply.force_sign = true;
+                reply
+            }
             Ok(AuthStep::Done {
                 token,
                 user,
@@ -260,6 +310,7 @@ impl Connection {
                 session.signing_required =
                     config.require_signing || request.security_mode.contains(SecurityMode::SIGNING_REQUIRED);
                 session.encrypt_data = encrypt;
+                session.expires_at = config.session_lifetime.map(|d| Instant::now() + d);
                 info!(user, session_id, ?dialect, "session established");
                 session.user = user;
                 let mut flags = SessionFlags::empty();
@@ -275,7 +326,7 @@ impl Connection {
             }
             Err(error) => {
                 debug!(%error, "authentication failed");
-                self.sessions.remove(&session_id);
+                self.remove_session(session_id);
                 return Err(NtStatus::LOGON_FAILURE.into());
             }
         };
@@ -283,12 +334,22 @@ impl Connection {
         Ok(reply)
     }
 
+    /// Removes a session after a failed (re)authentication, closing its opens ([MS-SMB2] 3.3.5.5.3).
+    fn remove_session(&mut self, session_id: u64) {
+        if let Some(mut session) = self.sessions.remove(&session_id) {
+            for (id, open) in session.opens.drain() {
+                finish_open(&self.locks, self.id, id, open);
+            }
+        }
+    }
+
     pub(crate) fn logoff(&mut self, session_id: u64) -> HandlerResult {
+        let (locks, connection) = (Arc::clone(&self.locks), self.id);
         let session = self.session(session_id)?;
         let opens: Vec<u64> = session.opens.keys().copied().collect();
         for id in opens {
             if let Some(open) = session.opens.remove(&id) {
-                finish_open(open);
+                finish_open(&locks, connection, id, open);
             }
         }
         self.logged_off.push(session_id);
@@ -331,6 +392,11 @@ impl Connection {
             if share.encrypt {
                 flags |= ShareFlags::ENCRYPT_DATA;
             }
+            let mut share_capabilities = ShareCapabilities::empty();
+            if share.is_dfs() {
+                flags |= ShareFlags::DFS | ShareFlags::DFS_ROOT;
+                share_capabilities |= ShareCapabilities::DFS;
+            }
             let maximal_access = if share.read_only {
                 AccessMask::FILE_GENERIC_READ | AccessMask::FILE_EXECUTE
             } else {
@@ -345,7 +411,7 @@ impl Connection {
                 TreeConnectResponse {
                     share_type: ShareType::DISK,
                     share_flags: flags,
-                    capabilities: ShareCapabilities::empty(),
+                    capabilities: share_capabilities,
                     maximal_access,
                 },
             )
@@ -361,6 +427,7 @@ impl Connection {
     }
 
     pub(crate) fn tree_disconnect(&mut self, session_id: u64, tree_id: u32) -> HandlerResult {
+        let (locks, connection) = (Arc::clone(&self.locks), self.id);
         let session = self.session(session_id)?;
         session.trees.remove(&tree_id).ok_or(NtStatus::NETWORK_NAME_DELETED)?;
         let opens: Vec<u64> = session
@@ -371,19 +438,28 @@ impl Connection {
             .collect();
         for id in opens {
             if let Some(open) = session.opens.remove(&id) {
-                finish_open(open);
+                finish_open(&locks, connection, id, open);
             }
         }
         Ok(Reply::ok(ResponseBody::TreeDisconnect))
     }
 
-    pub(crate) fn create(&mut self, session_id: u64, tree_id: u32, request: &CreateRequest) -> HandlerResult {
-        let share = self
-            .tree(session_id, tree_id)?
-            .share
-            .clone()
-            .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
-        let (path, relative) = sfs::resolve(&share.path, &request.name)?;
+    pub(crate) fn create(
+        &mut self,
+        session_id: u64,
+        tree_id: u32,
+        request: &CreateRequest,
+        dfs_operation: bool,
+    ) -> HandlerResult {
+        let Some(share) = self.tree(session_id, tree_id)?.share.clone() else {
+            return self.create_pipe(session_id, tree_id, request);
+        };
+        let name = if share.is_dfs() {
+            dfs_normalize(&share, &request.name, dfs_operation)?
+        } else {
+            request.name.clone()
+        };
+        let (path, relative) = sfs::resolve(&share.path, &name)?;
         let mut access = normalize_access(request.desired_access);
         if share.read_only {
             access &= !(WRITE_ACCESS | AccessMask::FILE_DELETE_CHILD);
@@ -526,6 +602,7 @@ impl Connection {
                 access,
                 delete_on_close,
                 search: None,
+                pipe: None,
             },
         );
 
@@ -542,6 +619,64 @@ impl Connection {
             file_attributes: attributes.file_attributes,
             file_id,
             contexts,
+        }));
+        reply.file_id = Some(file_id);
+        Ok(reply)
+    }
+
+    /// Opens a named pipe of `IPC$` (only `srvsvc`).
+    fn create_pipe(&mut self, session_id: u64, tree_id: u32, request: &CreateRequest) -> HandlerResult {
+        if !pipe::is_known(&request.name) {
+            return Err(NtStatus::OBJECT_NAME_NOT_FOUND.into());
+        }
+        let mut shares: Vec<ShareInfo1> = self
+            .config
+            .shares
+            .iter()
+            .map(|share| ShareInfo1 {
+                name: share.name.clone(),
+                share_type: rpc::STYPE_DISKTREE,
+                remark: share.remark.clone(),
+            })
+            .collect();
+        shares.push(ShareInfo1 {
+            name: "IPC$".to_owned(),
+            share_type: rpc::STYPE_IPC | rpc::STYPE_SPECIAL,
+            remark: "Remote IPC".to_owned(),
+        });
+        let id = self.next_file_id;
+        self.next_file_id += 1;
+        let file_id = FileId {
+            persistent: id,
+            volatile: id,
+        };
+        self.session(session_id)?.opens.insert(
+            id,
+            Open {
+                tree_id,
+                path: std::path::PathBuf::new(),
+                relative: request.name.clone(),
+                file: None,
+                is_dir: false,
+                access: normalize_access(request.desired_access),
+                delete_on_close: false,
+                search: None,
+                pipe: Some(SrvsvcPipe::new(shares)),
+            },
+        );
+        let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {
+            oplock_level: OplockLevel::NONE,
+            flags: CreateResponseFlags::empty(),
+            create_action: CreateAction::OPENED,
+            creation_time: FileTime::default(),
+            last_access_time: FileTime::default(),
+            last_write_time: FileTime::default(),
+            change_time: FileTime::default(),
+            allocation_size: 4096,
+            end_of_file: 0,
+            file_attributes: FileAttributes::NORMAL,
+            file_id,
+            contexts: Vec::new(),
         }));
         reply.file_id = Some(file_id);
         Ok(reply)
@@ -572,7 +707,7 @@ impl Connection {
                 };
             }
         }
-        finish_open(open);
+        finish_open(&self.locks, self.id, file_id.volatile, open);
         Ok(Reply::ok(ResponseBody::Close(response)))
     }
 
@@ -585,6 +720,7 @@ impl Connection {
     }
 
     pub(crate) fn read(&mut self, session_id: u64, tree_id: u32, request: &ReadRequest) -> HandlerResult {
+        let (locks, connection) = (Arc::clone(&self.locks), self.id);
         let max_io = self.negotiated()?.max_io;
         if request.length > max_io {
             return Err(NtStatus::INVALID_PARAMETER.into());
@@ -595,6 +731,28 @@ impl Connection {
             .intersects(AccessMask::FILE_READ_DATA | AccessMask::FILE_EXECUTE)
         {
             return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        if let Some(pipe) = open.pipe.as_mut() {
+            let (data, more) = pipe.read(request.length as usize).ok_or(NtStatus::PIPE_EMPTY)?;
+            let status = if more {
+                NtStatus::BUFFER_OVERFLOW
+            } else {
+                NtStatus::SUCCESS
+            };
+            return Ok(Reply::with_status(
+                status,
+                ResponseBody::Read(ReadResponse {
+                    data_remaining: 0,
+                    data,
+                }),
+            ));
+        }
+        let owner = Owner {
+            connection,
+            file: request.file_id.volatile,
+        };
+        if locks.conflicts(&open.path, owner, request.offset, u64::from(request.length), false) {
+            return Err(NtStatus::FILE_LOCK_CONFLICT.into());
         }
         let file = open.file.as_mut().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
         file.seek(SeekFrom::Start(request.offset))
@@ -620,6 +778,7 @@ impl Connection {
     }
 
     pub(crate) fn write(&mut self, session_id: u64, tree_id: u32, request: &WriteRequest) -> HandlerResult {
+        let (locks, connection) = (Arc::clone(&self.locks), self.id);
         let max_io = self.negotiated()?.max_io;
         if request.data.len() > max_io as usize {
             return Err(NtStatus::INVALID_PARAMETER.into());
@@ -631,17 +790,168 @@ impl Connection {
         {
             return Err(NtStatus::ACCESS_DENIED.into());
         }
+        if let Some(pipe) = open.pipe.as_mut() {
+            pipe.write(&request.data);
+            return Ok(Reply::ok(ResponseBody::Write(WriteResponse {
+                count: u32::try_from(request.data.len()).unwrap_or(u32::MAX),
+                remaining: 0,
+            })));
+        }
         let file = open.file.as_mut().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
-        let position = if request.offset == u64::MAX {
-            SeekFrom::End(0)
+        let offset = if request.offset == u64::MAX {
+            file.metadata().map_err(|e| status_from_io(&e))?.len()
         } else {
-            SeekFrom::Start(request.offset)
+            request.offset
         };
+        let owner = Owner {
+            connection,
+            file: request.file_id.volatile,
+        };
+        if locks.conflicts(&open.path, owner, offset, request.data.len() as u64, true) {
+            return Err(NtStatus::FILE_LOCK_CONFLICT.into());
+        }
+        let position = SeekFrom::Start(offset);
         file.seek(position).map_err(|e| status_from_io(&e))?;
         file.write_all(&request.data).map_err(|e| status_from_io(&e))?;
         Ok(Reply::ok(ResponseBody::Write(WriteResponse {
             count: u32::try_from(request.data.len()).unwrap_or(u32::MAX),
             remaining: 0,
+        })))
+    }
+
+    /// SMB2 LOCK ([MS-SMB2] 3.3.5.14). A lock that has to wait gets an interim response; the connection
+    /// completes it when the range is released, or with `STATUS_CANCELLED` on CANCEL.
+    pub(crate) fn lock(&mut self, header: &Header, encrypted: bool, request: &LockRequest) -> HandlerResult {
+        let (session_id, tree_id) = (header.session_id, header.tree_id);
+        let file_id = request.file_id;
+        let open = self.open(session_id, tree_id, file_id)?;
+        if open.file.is_none() {
+            return Err(NtStatus::INVALID_DEVICE_REQUEST.into());
+        }
+        let path = open.path.clone();
+        let owner = Owner {
+            connection: self.id,
+            file: file_id.volatile,
+        };
+        let first = request.locks.first().ok_or(NtStatus::INVALID_PARAMETER)?;
+
+        if first.flags.contains(LockFlags::UNLOCK) {
+            for element in &request.locks {
+                if element
+                    .flags
+                    .intersects(LockFlags::SHARED_LOCK | LockFlags::EXCLUSIVE_LOCK)
+                {
+                    return Err(NtStatus::INVALID_PARAMETER.into());
+                }
+                if !self.locks.unlock(&path, owner, element.offset, element.length) {
+                    return Err(NtStatus::RANGE_NOT_LOCKED.into());
+                }
+            }
+            return Ok(Reply::ok(ResponseBody::Lock));
+        }
+
+        let mut ranges = Vec::with_capacity(request.locks.len());
+        for element in &request.locks {
+            let shared = element.flags.contains(LockFlags::SHARED_LOCK);
+            let exclusive = element.flags.contains(LockFlags::EXCLUSIVE_LOCK);
+            if element.flags.contains(LockFlags::UNLOCK)
+                || shared == exclusive
+                || (request.locks.len() > 1 && !element.flags.contains(LockFlags::FAIL_IMMEDIATELY))
+            {
+                return Err(NtStatus::INVALID_PARAMETER.into());
+            }
+            ranges.push(Range {
+                offset: element.offset,
+                length: element.length,
+                exclusive,
+            });
+        }
+        if self.locks.try_lock(&path, owner, &ranges) {
+            return Ok(Reply::ok(ResponseBody::Lock));
+        }
+        let wait = !first.flags.contains(LockFlags::FAIL_IMMEDIATELY) && !self.in_compound;
+        if !wait {
+            return Err(NtStatus::LOCK_NOT_GRANTED.into());
+        }
+        let async_id = self.allocate_async_id();
+        debug!(async_id, message_id = header.message_id, "lock pending");
+        self.pending_locks.push(PendingLock {
+            async_id,
+            message_id: header.message_id,
+            session_id,
+            tree_id,
+            file_id,
+            path,
+            range: ranges[0],
+            encrypted,
+            signed: header.flags.contains(HeaderFlags::SIGNED),
+            credit_charge: header.credit_charge,
+        });
+        let mut reply = Reply::with_status(NtStatus::PENDING, ResponseBody::Error(ErrorResponse::default()));
+        reply.async_id = Some(async_id);
+        Ok(reply)
+    }
+
+    /// FSCTL_DFS_GET_REFERRALS ([MS-DFSC] 3.2.5.5): a link referral for paths under a link, else a root
+    /// referral to the share itself.
+    fn dfs_referral(&self, request: &IoctlRequest) -> HandlerResult {
+        let input = DfsReferralRequest::decode(&request.input).map_err(|_| NtStatus::INVALID_PARAMETER)?;
+        if input.max_referral_level < 3 {
+            return Err(NtStatus::NOT_SUPPORTED.into());
+        }
+        let version = input.max_referral_level.min(dfs::MAX_REFERRAL_LEVEL);
+        let components: Vec<&str> = input.request_file_name.split('\\').filter(|c| !c.is_empty()).collect();
+        let [server, share_name, rest @ ..] = components.as_slice() else {
+            return Err(NtStatus::NOT_FOUND.into());
+        };
+        let share = self
+            .config
+            .find_share(share_name)
+            .filter(|s| s.is_dfs())
+            .ok_or(NtStatus::NOT_FOUND)?;
+        let (consumed, server_type, header_flags, targets) = match share.find_link(rest) {
+            Some((link, depth)) => (2 + depth, 0, ReferralHeaderFlags::STORAGE_SERVERS, link.targets.clone()),
+            None => (
+                2,
+                dfs::SERVER_TYPE_ROOT,
+                ReferralHeaderFlags::REFERRAL_SERVERS | ReferralHeaderFlags::STORAGE_SERVERS,
+                vec![format!("\\{server}\\{}", share.name)],
+            ),
+        };
+        let dfs_path = format!("\\{}", components[..consumed].join("\\"));
+        let referrals = targets
+            .into_iter()
+            .enumerate()
+            .map(|(index, target)| DfsReferral {
+                version,
+                server_type,
+                flags: if version == 4 && index == 0 {
+                    ReferralEntryFlags::TARGET_SET_BOUNDARY
+                } else {
+                    ReferralEntryFlags::empty()
+                },
+                time_to_live: 300,
+                dfs_path: dfs_path.clone(),
+                dfs_alternate_path: dfs_path.clone(),
+                network_address: target,
+                expanded_names: Vec::new(),
+            })
+            .collect();
+        let output = DfsReferralResponse {
+            path_consumed: u16::try_from(dfs_path.encode_utf16().count() * 2).unwrap_or(u16::MAX),
+            header_flags,
+            referrals,
+        }
+        .encode()
+        .map_err(|_| NtStatus::INVALID_PARAMETER)?;
+        if output.len() > request.max_output_response as usize {
+            return Err(NtStatus::BUFFER_TOO_SMALL.into());
+        }
+        Ok(Reply::ok(ResponseBody::Ioctl(IoctlResponse {
+            ctl_code: request.ctl_code,
+            file_id: request.file_id,
+            input: Vec::new(),
+            output,
         })))
     }
 
@@ -674,6 +984,27 @@ impl Connection {
                     input: Vec::new(),
                     output,
                 })))
+            }
+            fsctl::DFS_GET_REFERRALS => self.dfs_referral(request),
+            fsctl::PIPE_TRANSCEIVE => {
+                let open = self.open(session_id, tree_id, request.file_id)?;
+                let pipe = open.pipe.as_mut().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
+                pipe.write(&request.input);
+                let (output, more) = pipe.read(request.max_output_response as usize).unwrap_or_default();
+                let status = if more {
+                    NtStatus::BUFFER_OVERFLOW
+                } else {
+                    NtStatus::SUCCESS
+                };
+                Ok(Reply::with_status(
+                    status,
+                    ResponseBody::Ioctl(IoctlResponse {
+                        ctl_code: request.ctl_code,
+                        file_id: request.file_id,
+                        input: Vec::new(),
+                        output,
+                    }),
+                ))
             }
             _ => {
                 if request.file_id != FileId::RELATED {
@@ -1090,7 +1421,22 @@ fn set_times(open: &Open, accessed: FileTime, modified: FileTime) -> Result<(), 
 }
 
 /// Releases an open, deleting the file when it was marked for deletion.
-fn finish_open(open: Open) {
+/// DFS name normalization ([MS-DFSC] 3.2.4.1): drops the `server\share` prefix of a DFS operation, and
+/// fails paths that a link covers with `STATUS_PATH_NOT_COVERED`.
+fn dfs_normalize(share: &Share, name: &str, dfs_operation: bool) -> Result<String, Fail> {
+    let mut components: Vec<&str> = name.split('\\').filter(|c| !c.is_empty()).collect();
+    if dfs_operation && components.len() >= 2 && components[1].eq_ignore_ascii_case(&share.name) {
+        components.drain(..2);
+    }
+    if share.find_link(&components).is_some() {
+        return Err(NtStatus::PATH_NOT_COVERED.into());
+    }
+    Ok(components.join("\\"))
+}
+
+/// Releases the locks of an open, closes it and deletes the file when asked to.
+fn finish_open(locks: &LockTable, connection: u64, id: u64, open: Open) {
+    locks.release(connection, Some(id));
     let Open {
         path,
         file,

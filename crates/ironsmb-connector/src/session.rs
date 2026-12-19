@@ -43,6 +43,8 @@ pub enum SessionStep {
     Send(SessionSetupRequest),
     /// The session is established.
     Established(SessionInfo),
+    /// The reauthentication succeeded; the session keeps its keys ([MS-SMB2] 3.2.5.3.2).
+    Reauthenticated,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,7 @@ pub struct SessionSetup {
     preauth: PreauthHash,
     session_id: u64,
     state: State,
+    reauthentication: bool,
 }
 
 impl SessionSetup {
@@ -80,7 +83,28 @@ impl SessionSetup {
             preauth: info.preauth.clone(),
             session_id: 0,
             state: State::Initial,
+            reauthentication: false,
         })
+    }
+
+    /// Reauthenticates the existing session `session_id` ([MS-SMB2] 3.2.4.2.3.1), when the server answered
+    /// `STATUS_NETWORK_SESSION_EXPIRED` or the application asks for it. The session keeps its keys, so the
+    /// driver signs (or encrypts) these requests with them and checks the responses as for any other request.
+    pub fn reauthenticate(
+        info: &ConnectionInfo,
+        credentials: &Credentials,
+        network: Arc<dyn NetworkClient + Send + Sync>,
+        session_id: u64,
+    ) -> ConnectorResult<Self> {
+        let mut setup = Self::new(info, credentials, network)?;
+        setup.session_id = session_id;
+        setup.reauthentication = true;
+        Ok(setup)
+    }
+
+    /// `true` for a reauthentication.
+    pub fn is_reauthentication(&self) -> bool {
+        self.reauthentication
     }
 
     /// `true` when the SSPI steps may block (Kerberos talking to the KDC): run them on a blocking thread.
@@ -172,6 +196,15 @@ impl SessionSetup {
             self.sspi.step(Some(&body.security_buffer))?;
         }
         self.state = State::Done;
+        if self.reauthentication {
+            if !self.sspi.is_complete() {
+                return Err(ConnectorError::protocol(
+                    "the reauthentication did not complete the security context",
+                ));
+            }
+            tracing::debug!(session_id = self.session_id, "session reauthenticated");
+            return Ok(SessionStep::Reauthenticated);
+        }
 
         let flags = body.session_flags;
         let unauthenticated = flags.intersects(SessionFlags::IS_GUEST | SessionFlags::IS_NULL);

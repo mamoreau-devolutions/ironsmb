@@ -3,14 +3,17 @@
 //! - `IRONSMB_TEST_SERVER`: `host` or `host:port`.
 //! - `IRONSMB_TEST_SHARE`: a writable share; the tests work in a fresh directory and remove it.
 //! - `IRONSMB_TEST_USER` and `IRONSMB_TEST_PASSWORD`: NTLM credentials (`user` or `DOMAIN\user`).
+//! - `IRONSMB_TEST_ALL_DIALECTS`: set to `1` to fail when the server rejects one of the dialects.
+//! - `IRONSMB_TEST_DFS_PATH`: `namespace\link`, a DFS link to the root of `IRONSMB_TEST_SHARE` on the same
+//!   server; the DFS test runs only when it is set.
 //!
 //! Without `IRONSMB_TEST_SERVER`, the tests pass without doing anything.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ironsmb_server::Dialect;
 use ironsmb_tokio::pdu::NtStatus;
-use ironsmb_tokio::{Client, ClientConfig, EncryptionMode, Tree};
+use ironsmb_tokio::{Client, ClientConfig, DfsResolver, EncryptionMode, OpenOptions, Tree};
 
 use crate::common::{credentials_for, init_tracing, pattern};
 
@@ -55,6 +58,10 @@ async fn connect(target: &Target, config: ClientConfig) -> Option<Tree> {
     Some(session.tree_connect(&target.share).await.expect("tree connect"))
 }
 
+fn all_dialects_required() -> bool {
+    std::env::var("IRONSMB_TEST_ALL_DIALECTS").is_ok_and(|v| v == "1")
+}
+
 fn unique_dir(tag: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -92,6 +99,7 @@ async fn remote_every_dialect() {
     for dialect in Dialect::ALL {
         let config = ClientConfig::default().with_dialect_range(dialect, dialect);
         let Some(tree) = connect(&target, config).await else {
+            assert!(!all_dialects_required(), "the server rejected {dialect:?}");
             continue;
         };
         assert_eq!(tree.session().client().dialect(), dialect);
@@ -115,4 +123,131 @@ async fn remote_encryption() {
         assert!(tree.is_encrypted());
         exercise(&tree, &format!("enc-{:04x}", dialect.0)).await;
     }
+}
+
+#[tokio::test]
+async fn remote_reauthentication() {
+    let Some(target) = target() else { return };
+    for dialect in Dialect::ALL {
+        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        let Some(tree) = connect(&target, config).await else {
+            continue;
+        };
+        tree.session().reauthenticate().await.expect("reauthenticate");
+        assert_eq!(tree.session().reauthentications(), 1);
+        exercise(&tree, &format!("reauth-{:04x}", dialect.0)).await;
+    }
+}
+
+#[tokio::test]
+async fn remote_locks_and_cancel() {
+    let Some(target) = target() else { return };
+    let Some(first) = connect(&target, ClientConfig::default()).await else {
+        return;
+    };
+    let second = connect(&target, ClientConfig::default())
+        .await
+        .expect("second connection");
+    let dir = unique_dir("locks");
+    first.create_directory(&dir).await.expect("mkdir");
+    let path = format!("{dir}/locked.bin");
+    first.write_file(&path, &[1u8; 4096]).await.expect("write");
+    let options = OpenOptions::new().read(true).write(true);
+    let a = first.open(&path, &options).await.expect("open a");
+    let b = second.open(&path, &options).await.expect("open b");
+
+    a.lock(0, 100, true).await.expect("lock");
+    assert!(!b.try_lock(10, 10, true).await.expect("try lock"));
+    assert!(b.try_lock(200, 10, true).await.expect("try lock elsewhere"));
+
+    // A blocked lock is granted when the range is released...
+    let waiter = {
+        let second = second.clone();
+        let path = path.clone();
+        tokio::spawn(async move {
+            let c = second.open(&path, &OpenOptions::new().read(true).write(true)).await?;
+            c.lock(50, 10, true).await?;
+            c.unlock(50, 10).await?;
+            c.close().await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiter.is_finished(), "the lock must wait");
+    a.unlock(0, 100).await.expect("unlock");
+    tokio::time::timeout(Duration::from_secs(10), waiter)
+        .await
+        .expect("granted")
+        .expect("join")
+        .expect("lock after release");
+
+    // ...and a dropped one is cancelled.
+    a.lock(0, 100, true).await.expect("lock again");
+    let result = tokio::time::timeout(Duration::from_millis(300), b.lock(0, 100, true)).await;
+    assert!(result.is_err(), "still waiting");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.unlock(0, 100).await.expect("unlock");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        a.try_lock(0, 100, true).await.expect("try lock"),
+        "the cancelled lock was not granted"
+    );
+    a.unlock(0, 100).await.expect("unlock");
+
+    b.close().await.expect("close b");
+    a.close().await.expect("close a");
+    first.remove_file(&path).await.expect("rm");
+    first.remove_directory(&dir).await.expect("rmdir");
+}
+
+#[tokio::test]
+async fn remote_dfs() {
+    let Some(target) = target() else { return };
+    let Some(dfs_path) = std::env::var("IRONSMB_TEST_DFS_PATH").ok().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let address = target.address.clone();
+    let resolver = DfsResolver::new(credentials_for(&target.user, &target.password), ClientConfig::default())
+        .with_address_resolver(move |_| address.clone());
+
+    let namespace = dfs_path.split(['\\', '/']).next().unwrap_or_default();
+    let root = resolver
+        .resolve(&format!("\\\\{}\\{namespace}", target.host))
+        .await
+        .expect("resolve the namespace root");
+    assert!(root.tree.is_dfs(), "{namespace} is not a DFS share");
+
+    let name = format!("{}.txt", unique_dir("dfs"));
+    let resolved = resolver
+        .resolve(&format!("\\\\{}\\{dfs_path}\\{name}", target.host))
+        .await
+        .expect("resolve the link");
+    assert!(
+        resolved
+            .unc
+            .to_ascii_lowercase()
+            .contains(&target.share.to_ascii_lowercase()),
+        "{} is not on {}",
+        resolved.unc,
+        target.share
+    );
+    assert_eq!(resolved.path, name);
+    resolved
+        .tree
+        .write_file(&resolved.path, b"via dfs")
+        .await
+        .expect("write through the link");
+
+    let tree = connect(&target, ClientConfig::default()).await.expect("connect");
+    assert_eq!(tree.read_file(&name).await.expect("read through the share"), b"via dfs");
+    tree.remove_file(&name).await.expect("rm");
+}
+
+#[tokio::test]
+async fn remote_list_shares() {
+    let Some(target) = target() else { return };
+    let tree = connect(&target, ClientConfig::default()).await.expect("connect");
+    let shares = tree.session().list_shares().await.expect("list shares");
+    let names: Vec<String> = shares.iter().map(|s| s.name.to_ascii_lowercase()).collect();
+    assert!(names.contains(&target.share.to_ascii_lowercase()), "{names:?}");
+    assert!(names.contains(&"ipc$".to_owned()), "{names:?}");
 }

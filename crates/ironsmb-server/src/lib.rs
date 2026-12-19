@@ -5,9 +5,11 @@ mod config;
 mod connection;
 mod fs;
 mod handlers;
+mod locks;
+mod pipe;
 mod server;
 
-pub use config::{ServerConfig, Share, User};
+pub use config::{DfsLink, ServerConfig, Share, User};
 pub use ironsmb_crypto::{Cipher, SigningAlgorithm};
 pub use ironsmb_pdu::Dialect;
 pub use server::{Server, ServerHandle};

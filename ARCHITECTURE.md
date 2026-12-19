@@ -28,6 +28,9 @@ Wire formats of [MS-SMB2] section 2 and [MS-FSCC]:
   `STATUS_MORE_PROCESSING_REQUIRED` for SESSION_SETUP or `STATUS_BUFFER_OVERFLOW` for READ)
 - `transform`: the TRANSFORM_HEADER of encrypted messages
 - `fscc`: file information classes, directory entries, file system information, FSCTL codes
+- `dfs`: DFS referral requests and responses ([MS-DFSC] 2.2)
+- `rpc`: connection-oriented DCE/RPC PDUs (bind, request, response, fault) and the NDR of srvsvc
+  `NetrShareEnum`
 
 ## ironsmb-crypto
 
@@ -65,10 +68,20 @@ credentials). Kerberos steps may block on the KDC, so the driver runs them on a 
   fails a request that needs more credits than the server will ever grant instead of waiting forever.
 - `Client` (connection + negotiation), `Session` (keys, signing and encryption policy), `Tree` (share,
   encryption, VALIDATE_NEGOTIATE_INFO), `File` (handle; pipelined reads and writes in negotiated-size chunks).
+- Reauthentication: a `Session` keeps its credentials. A request that fails with
+  `STATUS_NETWORK_SESSION_EXPIRED` reauthenticates (once, however many requests failed at the same time; new
+  requests wait meanwhile) and is sent again. The session keys do not change.
+- Cancel: a request whose future is dropped before its response arrives is cancelled with SMB2 CANCEL, using
+  the `AsyncId` of its interim response when it got one.
+- `DfsResolver`: referral requests over `IPC$` and one session per server, following links until a share
+  that is not DFS, or the DFS root itself, holds the path.
+- `rpc`: DCE/RPC over a named pipe with `FSCTL_PIPE_TRANSCEIVE` and reads, for `Session::list_shares`.
 
 ## ironsmb-server
 
-A test server: a Tokio listener, one task per connection processing its requests in order. It negotiates
+A test server: a Tokio listener, one task per connection processing its requests in order, plus a lock
+table shared by the connections. A blocked LOCK stays pending in its connection, which tries it again each
+time a lock is released. It negotiates
 every dialect (with configurable signing algorithms and ciphers), authenticates users with the sspi-rs
 Negotiate acceptor (NTLM), signs and encrypts per session or per share, and serves directories with
 `std::fs`, confining paths to the share. It exists so the client can be tested end to end in CI without a

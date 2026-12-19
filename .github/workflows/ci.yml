@@ -19,7 +19,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
@@ -39,7 +39,7 @@ jobs:
     name: Integration [Samba]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
@@ -53,6 +53,8 @@ jobs:
           IRONSMB_TEST_SHARE: data
           IRONSMB_TEST_USER: alice
           IRONSMB_TEST_PASSWORD: Wonderland-2026
+          IRONSMB_TEST_ALL_DIALECTS: "1"
+          IRONSMB_TEST_DFS_PATH: dfs\link
         run: cargo test -p ironsmb-testsuite --locked remote -- --nocapture
 
       - name: Server log

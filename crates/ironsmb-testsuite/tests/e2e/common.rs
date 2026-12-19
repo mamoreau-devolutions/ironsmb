@@ -78,9 +78,13 @@ impl Fixture {
     }
 
     pub(crate) async fn tree(&self, config: ClientConfig) -> Tree {
+        self.tree_named(config, SHARE).await
+    }
+
+    pub(crate) async fn tree_named(&self, config: ClientConfig, share: &str) -> Tree {
         self.session(config)
             .await
-            .tree_connect(SHARE)
+            .tree_connect(share)
             .await
             .expect("tree connect")
     }
