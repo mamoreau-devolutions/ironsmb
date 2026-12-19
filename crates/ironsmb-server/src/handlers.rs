@@ -12,29 +12,34 @@ use ironsmb_pdu::dfs::{
     self, DfsReferral, DfsReferralRequest, DfsReferralResponse, ReferralEntryFlags, ReferralHeaderFlags,
 };
 use ironsmb_pdu::fscc::{
-    AccessMask, CreateAction, CreateDisposition, CreateOptions, DirectoryEntry, FileAllInformation, FileAttributes,
-    FileFsAttributeInformation, FileFsFullSizeInformation, FileFsSizeInformation, FileFsVolumeInformation,
-    FileInformationClass, FileRenameInformation, FileTime, FsInformationClass, InfoType, OplockLevel, fsctl,
+    AccessMask, CreateAction, CreateDisposition, CreateOptions, DirectoryEntry, FileAction, FileAllInformation,
+    FileAttributes, FileFsAttributeInformation, FileFsFullSizeInformation, FileFsSizeInformation,
+    FileFsVolumeInformation, FileInformationClass, FileNotifyInformation, FileRenameInformation, FileTime,
+    FsInformationClass, InfoType, OplockLevel, fsctl,
 };
+use ironsmb_pdu::oplock::{LeaseBreakAck, LeaseContext, OplockBreak, OplockBreakRequest, OplockBreakResponse};
 use ironsmb_pdu::rpc::{self, ShareInfo1};
 use ironsmb_pdu::{
-    Capabilities, CipherId, CloseFlags, CloseResponse, CreateContext, CreateRequest, CreateResponse,
-    CreateResponseFlags, Dialect, ErrorResponse, FileId, HashAlgorithm, Header, HeaderFlags, IoctlRequest,
-    IoctlResponse, LockFlags, LockRequest, NegotiateContext, NegotiateRequest, NegotiateResponse, NtStatus,
-    OutputBufferResponse, QueryDirectoryFlags, QueryDirectoryRequest, QueryInfoRequest, ReadRequest, ReadResponse,
-    ResponseBody, SecurityMode, SessionFlags, SessionSetupFlags, SessionSetupRequest, SessionSetupResponse,
-    SetInfoRequest, ShareCapabilities, ShareFlags, ShareType, TreeConnectRequest, TreeConnectResponse,
-    ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse, WriteRequest, WriteResponse, find_create_context,
+    Capabilities, ChangeNotifyFlags, ChangeNotifyRequest, CipherId, CloseFlags, CloseResponse, Command,
+    CompletionFilter, CreateContext, CreateRequest, CreateResponse, CreateResponseFlags, Dialect, FileId,
+    HashAlgorithm, Header, IoctlRequest, IoctlResponse, LockFlags, LockRequest, NegotiateContext, NegotiateRequest,
+    NegotiateResponse, NtStatus, OutputBufferResponse, QueryDirectoryFlags, QueryDirectoryRequest, QueryInfoRequest,
+    ReadRequest, ReadResponse, ResponseBody, SecurityMode, SessionFlags, SessionSetupFlags, SessionSetupRequest,
+    SessionSetupResponse, SetInfoRequest, ShareCapabilities, ShareFlags, ShareType, TreeConnectRequest,
+    TreeConnectResponse, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse, WriteRequest, WriteResponse,
+    find_create_context,
 };
 use tracing::{debug, info};
 
 use crate::auth::{Acceptor, AuthStep};
 use crate::config::Share;
 use crate::connection::{
-    Connection, Fail, HandlerResult, Negotiated, Open, PendingLock, Reply, Search, Session, TreeConnect,
+    Connection, Fail, HandlerResult, Negotiated, Open, PendingLock, PendingNotify, Reply, Search, Session, TreeConnect,
 };
 use crate::fs::{self as sfs, Attributes, CLUSTER_SIZE, status_from_io};
 use crate::locks::{LockTable, Owner, Range};
+use crate::notify::{ChangeHub, Watch};
+use crate::oplocks::{OpenInfo, OplockTable, Requested, Requester};
 use crate::pipe::{self, SrvsvcPipe};
 
 /// Capacity reported for every share, in allocation units.
@@ -100,6 +105,9 @@ impl Connection {
         let mut capabilities = Capabilities::empty();
         if large_mtu {
             capabilities |= Capabilities::LARGE_MTU;
+        }
+        if config.leasing && dialect >= Dialect::SMB_2_1 {
+            capabilities |= Capabilities::LEASING;
         }
         if config.shares.iter().any(Share::is_dfs) {
             capabilities |= Capabilities::DFS;
@@ -338,18 +346,23 @@ impl Connection {
     fn remove_session(&mut self, session_id: u64) {
         if let Some(mut session) = self.sessions.remove(&session_id) {
             for (id, open) in session.opens.drain() {
-                finish_open(&self.locks, self.id, id, open);
+                finish_open(&self.locks, &self.changes, &self.oplocks, self.id, id, open);
             }
         }
     }
 
     pub(crate) fn logoff(&mut self, session_id: u64) -> HandlerResult {
-        let (locks, connection) = (Arc::clone(&self.locks), self.id);
+        let (locks, changes, oplocks, connection) = (
+            Arc::clone(&self.locks),
+            self.changes.clone(),
+            Arc::clone(&self.oplocks),
+            self.id,
+        );
         let session = self.session(session_id)?;
         let opens: Vec<u64> = session.opens.keys().copied().collect();
         for id in opens {
             if let Some(open) = session.opens.remove(&id) {
-                finish_open(&locks, connection, id, open);
+                finish_open(&locks, &changes, &oplocks, connection, id, open);
             }
         }
         self.logged_off.push(session_id);
@@ -427,7 +440,12 @@ impl Connection {
     }
 
     pub(crate) fn tree_disconnect(&mut self, session_id: u64, tree_id: u32) -> HandlerResult {
-        let (locks, connection) = (Arc::clone(&self.locks), self.id);
+        let (locks, changes, oplocks, connection) = (
+            Arc::clone(&self.locks),
+            self.changes.clone(),
+            Arc::clone(&self.oplocks),
+            self.id,
+        );
         let session = self.session(session_id)?;
         session.trees.remove(&tree_id).ok_or(NtStatus::NETWORK_NAME_DELETED)?;
         let opens: Vec<u64> = session
@@ -438,7 +456,7 @@ impl Connection {
             .collect();
         for id in opens {
             if let Some(open) = session.opens.remove(&id) {
-                finish_open(&locks, connection, id, open);
+                finish_open(&locks, &changes, &oplocks, connection, id, open);
             }
         }
         Ok(Reply::ok(ResponseBody::TreeDisconnect))
@@ -450,7 +468,9 @@ impl Connection {
         tree_id: u32,
         request: &CreateRequest,
         dfs_operation: bool,
+        may_wait: bool,
     ) -> HandlerResult {
+        let tree_encrypt = self.tree(session_id, tree_id)?.encrypt;
         let Some(share) = self.tree(session_id, tree_id)?.share.clone() else {
             return self.create_pipe(session_id, tree_id, request);
         };
@@ -492,6 +512,27 @@ impl Connection {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(status_from_io(&e).into()),
         };
+
+        // Oplocks and leases of other opens break before this open goes ahead ([MS-SMB2] 3.3.5.9).
+        let requested = self.requested_caching(request);
+        let client_guid = self.negotiated()?.client_guid;
+        if existing.as_ref().is_some_and(fs::Metadata::is_file) {
+            let requester = Requester {
+                client_guid,
+                lease_key: match requested {
+                    Requested::Lease(lease) => Some(lease.key),
+                    _ => None,
+                },
+            };
+            if let Some(deadline) = self
+                .oplocks
+                .break_for_open(&path, requester, self.config.oplock_break_timeout)
+                && may_wait
+            {
+                debug!(path = %path.display(), "create waits for oplock breaks");
+                return Err(Fail::Wait { path, deadline });
+            }
+        }
 
         let action = match existing {
             Some(metadata) => {
@@ -550,6 +591,15 @@ impl Connection {
 
         let metadata = fs::metadata(&path).map_err(|e| status_from_io(&e))?;
         let is_dir = metadata.is_dir();
+        if action == CreateAction::CREATED {
+            self.changes.one(&path, FileAction::ADDED, name_filter(is_dir));
+        } else if action != CreateAction::OPENED {
+            self.changes.one(
+                &path,
+                FileAction::MODIFIED,
+                CompletionFilter::SIZE | CompletionFilter::LAST_WRITE,
+            );
+        }
         if delete_on_close && is_dir {
             if relative.is_empty() {
                 return Err(NtStatus::ACCESS_DENIED.into());
@@ -591,6 +641,25 @@ impl Connection {
             persistent: id,
             volatile: id,
         };
+        let encrypt = tree_encrypt || self.session(session_id)?.encrypt_data;
+        let (oplock_level, lease) = if is_dir {
+            (OplockLevel::NONE, None)
+        } else {
+            let info = OpenInfo {
+                owner: Owner {
+                    connection: self.id,
+                    file: id,
+                },
+                session_id,
+                file_id,
+                client_guid,
+                encrypt,
+            };
+            self.oplocks.grant(&path, info, requested)
+        };
+        if let Some(lease) = lease {
+            contexts.push(CreateContext::new(CreateContext::REQUEST_LEASE, lease.encode()));
+        }
         self.session(session_id)?.opens.insert(
             id,
             Open {
@@ -603,11 +672,12 @@ impl Connection {
                 delete_on_close,
                 search: None,
                 pipe: None,
+                watch: None,
             },
         );
 
         let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {
-            oplock_level: OplockLevel::NONE,
+            oplock_level,
             flags: CreateResponseFlags::empty(),
             create_action: action,
             creation_time: attributes.creation_time,
@@ -622,6 +692,63 @@ impl Connection {
         }));
         reply.file_id = Some(file_id);
         Ok(reply)
+    }
+
+    /// What a CREATE asks for: a lease (when the server grants them), an oplock or nothing.
+    fn requested_caching(&self, request: &CreateRequest) -> Requested {
+        let Some(negotiated) = self.negotiated.as_ref() else {
+            return Requested::None;
+        };
+        match request.requested_oplock_level {
+            OplockLevel::LEASE => {
+                let leasing = self.config.leasing && negotiated.dialect >= Dialect::SMB_2_1;
+                find_create_context(&request.contexts, CreateContext::REQUEST_LEASE)
+                    .filter(|_| leasing)
+                    .and_then(|context| LeaseContext::decode(&context.data).ok())
+                    .map_or(Requested::None, |mut lease| {
+                        lease.v2 &= negotiated.dialect.is_smb3();
+                        Requested::Lease(lease)
+                    })
+            }
+            level @ (OplockLevel::II | OplockLevel::EXCLUSIVE | OplockLevel::BATCH) => Requested::Oplock(level),
+            _ => Requested::None,
+        }
+    }
+
+    /// SMB2 OPLOCK_BREAK acknowledgments ([MS-SMB2] 3.3.5.22).
+    pub(crate) fn oplock_break(
+        &mut self,
+        session_id: u64,
+        tree_id: u32,
+        request: &OplockBreakRequest,
+    ) -> HandlerResult {
+        match *request {
+            OplockBreakRequest::Oplock(ack) => {
+                let connection = self.id;
+                let path = self.open(session_id, tree_id, ack.file_id)?.path.clone();
+                let owner = Owner {
+                    connection,
+                    file: ack.file_id.volatile,
+                };
+                let level = self.oplocks.acknowledge_oplock(&path, owner, ack.oplock_level)?;
+                Ok(Reply::ok(ResponseBody::OplockBreak(OplockBreakResponse::Oplock(
+                    OplockBreak {
+                        oplock_level: level,
+                        file_id: ack.file_id,
+                    },
+                ))))
+            }
+            OplockBreakRequest::Lease(ack) => {
+                let client_guid = self.negotiated()?.client_guid;
+                let state = self.oplocks.acknowledge_lease(client_guid, ack.lease_key, ack.state)?;
+                Ok(Reply::ok(ResponseBody::OplockBreak(OplockBreakResponse::Lease(
+                    LeaseBreakAck {
+                        lease_key: ack.lease_key,
+                        state,
+                    },
+                ))))
+            }
+        }
     }
 
     /// Opens a named pipe of `IPC$` (only `srvsvc`).
@@ -662,6 +789,7 @@ impl Connection {
                 delete_on_close: false,
                 search: None,
                 pipe: Some(SrvsvcPipe::new(shares)),
+                watch: None,
             },
         );
         let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {
@@ -707,7 +835,14 @@ impl Connection {
                 };
             }
         }
-        finish_open(&self.locks, self.id, file_id.volatile, open);
+        finish_open(
+            &self.locks,
+            &self.changes,
+            &self.oplocks,
+            self.id,
+            file_id.volatile,
+            open,
+        );
         Ok(Reply::ok(ResponseBody::Close(response)))
     }
 
@@ -778,7 +913,12 @@ impl Connection {
     }
 
     pub(crate) fn write(&mut self, session_id: u64, tree_id: u32, request: &WriteRequest) -> HandlerResult {
-        let (locks, connection) = (Arc::clone(&self.locks), self.id);
+        let (locks, changes, oplocks, connection) = (
+            Arc::clone(&self.locks),
+            self.changes.clone(),
+            Arc::clone(&self.oplocks),
+            self.id,
+        );
         let max_io = self.negotiated()?.max_io;
         if request.data.len() > max_io as usize {
             return Err(NtStatus::INVALID_PARAMETER.into());
@@ -813,6 +953,12 @@ impl Connection {
         let position = SeekFrom::Start(offset);
         file.seek(position).map_err(|e| status_from_io(&e))?;
         file.write_all(&request.data).map_err(|e| status_from_io(&e))?;
+        oplocks.break_for_write(&open.path, owner);
+        changes.one(
+            &open.path,
+            FileAction::MODIFIED,
+            CompletionFilter::SIZE | CompletionFilter::LAST_WRITE,
+        );
         Ok(Reply::ok(ResponseBody::Write(WriteResponse {
             count: u32::try_from(request.data.len()).unwrap_or(u32::MAX),
             remaining: 0,
@@ -873,22 +1019,50 @@ impl Connection {
         if !wait {
             return Err(NtStatus::LOCK_NOT_GRANTED.into());
         }
-        let async_id = self.allocate_async_id();
-        debug!(async_id, message_id = header.message_id, "lock pending");
+        let (request, reply) = self.go_async(header, Command::Lock, file_id, encrypted);
         self.pending_locks.push(PendingLock {
-            async_id,
-            message_id: header.message_id,
-            session_id,
-            tree_id,
-            file_id,
+            request,
             path,
             range: ranges[0],
-            encrypted,
-            signed: header.flags.contains(HeaderFlags::SIGNED),
-            credit_charge: header.credit_charge,
         });
-        let mut reply = Reply::with_status(NtStatus::PENDING, ResponseBody::Error(ErrorResponse::default()));
-        reply.async_id = Some(async_id);
+        Ok(reply)
+    }
+
+    /// SMB2 CHANGE_NOTIFY ([MS-SMB2] 3.3.5.19). The first request on a directory handle starts watching it;
+    /// changes are buffered between requests. A request with nothing to report yet gets an interim response
+    /// and completes when changes come, when the handle is closed (`STATUS_NOTIFY_CLEANUP`) or on CANCEL.
+    pub(crate) fn change_notify(
+        &mut self,
+        header: &Header,
+        encrypted: bool,
+        request: &ChangeNotifyRequest,
+    ) -> HandlerResult {
+        let in_compound = self.in_compound;
+        let open = self.open(header.session_id, header.tree_id, request.file_id)?;
+        if !open.is_dir || open.pipe.is_some() {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+        if !open.access.contains(AccessMask::FILE_LIST_DIRECTORY) {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        let recursive = request.flags.contains(ChangeNotifyFlags::WATCH_TREE);
+        let watch = open
+            .watch
+            .get_or_insert_with(|| Watch::new(open.path.clone(), recursive, request.completion_filter));
+        watch.recursive = recursive;
+        watch.filter = request.completion_filter;
+        if watch.has_news() {
+            let (status, body) = notify_response(watch, request.output_buffer_length);
+            return Ok(Reply::with_status(status, body));
+        }
+        if in_compound {
+            return Err(NtStatus::NOT_SUPPORTED.into());
+        }
+        let (pending, reply) = self.go_async(header, Command::ChangeNotify, request.file_id, encrypted);
+        self.pending_notifies.push(PendingNotify {
+            request: pending,
+            output_buffer_length: request.output_buffer_length,
+        });
         Ok(reply)
     }
 
@@ -1227,6 +1401,8 @@ impl Connection {
         }
         let class = FileInformationClass(request.file_info_class);
         let mut cursor = ReadCursor::new(&request.buffer);
+        let changes = self.changes.clone();
+        let (oplocks, connection) = (Arc::clone(&self.oplocks), self.id);
         {
             let open = self.open(session_id, tree_id, request.file_id)?;
             match class {
@@ -1237,6 +1413,11 @@ impl Connection {
                     let info = ironsmb_pdu::fscc::FileBasicInformation::decode(&mut cursor)
                         .map_err(|_| NtStatus::INFO_LENGTH_MISMATCH)?;
                     set_times(open, info.last_access_time, info.last_write_time)?;
+                    changes.one(
+                        &open.path,
+                        FileAction::MODIFIED,
+                        CompletionFilter::ATTRIBUTES | CompletionFilter::LAST_WRITE | CompletionFilter::LAST_ACCESS,
+                    );
                     return Ok(Reply::ok(ResponseBody::SetInfo));
                 }
                 FileInformationClass::END_OF_FILE | FileInformationClass::ALLOCATION => {
@@ -1247,6 +1428,12 @@ impl Connection {
                     let file = open.file.as_mut().ok_or(NtStatus::INVALID_PARAMETER)?;
                     if class == FileInformationClass::END_OF_FILE {
                         file.set_len(size).map_err(|e| status_from_io(&e))?;
+                        let owner = Owner {
+                            connection,
+                            file: request.file_id.volatile,
+                        };
+                        oplocks.break_for_write(&open.path, owner);
+                        changes.one(&open.path, FileAction::MODIFIED, CompletionFilter::SIZE);
                     }
                     return Ok(Reply::ok(ResponseBody::SetInfo));
                 }
@@ -1313,6 +1500,13 @@ impl Connection {
             return Err(NtStatus::OBJECT_PATH_NOT_FOUND.into());
         }
         fs::rename(&source, &target).map_err(|e| status_from_io(&e))?;
+        self.changes.send(
+            name_filter(target.is_dir()),
+            vec![
+                (source, FileAction::RENAMED_OLD_NAME),
+                (target.clone(), FileAction::RENAMED_NEW_NAME),
+            ],
+        );
 
         // Opens under the old path follow the rename.
         let session = self.session(session_id)?;
@@ -1435,8 +1629,9 @@ fn dfs_normalize(share: &Share, name: &str, dfs_operation: bool) -> Result<Strin
 }
 
 /// Releases the locks of an open, closes it and deletes the file when asked to.
-fn finish_open(locks: &LockTable, connection: u64, id: u64, open: Open) {
+fn finish_open(locks: &LockTable, changes: &ChangeHub, oplocks: &OplockTable, connection: u64, id: u64, open: Open) {
     locks.release(connection, Some(id));
+    oplocks.close(&open.path, Owner { connection, file: id });
     let Open {
         path,
         file,
@@ -1451,8 +1646,42 @@ fn finish_open(locks: &LockTable, connection: u64, id: u64, open: Open) {
         } else {
             fs::remove_file(&path)
         };
-        if let Err(error) = result {
-            debug!(%error, path = %path.display(), "delete on close failed");
+        match result {
+            Ok(()) => changes.one(&path, FileAction::REMOVED, name_filter(is_dir)),
+            Err(error) => debug!(%error, path = %path.display(), "delete on close failed"),
         }
+    }
+}
+
+/// `FILE_NAME` or `DIR_NAME`.
+fn name_filter(is_dir: bool) -> CompletionFilter {
+    if is_dir {
+        CompletionFilter::DIR_NAME
+    } else {
+        CompletionFilter::FILE_NAME
+    }
+}
+
+/// Takes the buffered changes of a watch as a CHANGE_NOTIFY response: `STATUS_NOTIFY_ENUM_DIR` when changes
+/// were lost or do not fit in `output_buffer_length`.
+pub(crate) fn notify_response(watch: &mut Watch, output_buffer_length: u32) -> (NtStatus, ResponseBody) {
+    let overflow = std::mem::take(&mut watch.overflow);
+    let entries = std::mem::take(&mut watch.buffered);
+    let buffer = if overflow {
+        None
+    } else {
+        FileNotifyInformation::encode_list(&entries)
+            .ok()
+            .filter(|b| b.len() <= output_buffer_length as usize)
+    };
+    match buffer {
+        Some(buffer) => (
+            NtStatus::SUCCESS,
+            ResponseBody::ChangeNotify(OutputBufferResponse { buffer }),
+        ),
+        None => (
+            NtStatus::NOTIFY_ENUM_DIR,
+            ResponseBody::ChangeNotify(OutputBufferResponse::default()),
+        ),
     }
 }

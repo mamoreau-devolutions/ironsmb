@@ -25,8 +25,13 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **DFS**: DFS shares (`SMB2_FLAGS_DFS_OPERATIONS` paths), referrals (`FSCTL_DFS_GET_REFERRALS`, versions 1
   to 4) and a resolver that follows links across shares and servers
 - **Share enumeration**: srvsvc `NetrShareEnum` over DCE/RPC on the `\PIPE\srvsvc` named pipe
+- **Change notifications**: `Tree::watch` reports what changes in a directory (and its subdirectories)
+- **Oplocks and leases**: opens can ask for an oplock or a lease (version 1 or 2, shared by opens with the
+  same key); the client acknowledges breaks, `File::caching` shows the current state and `Client::breaks`
+  reports each break
 - **Test server**: a small SMB2/SMB3 server backed by local directories, used for end-to-end tests of every
-  dialect, signing algorithm and cipher, and of session expiry, locks, DFS namespaces and share enumeration
+  dialect, signing algorithm and cipher, and of session expiry, locks, DFS namespaces, share enumeration,
+  change notifications, oplocks and leases
 
 ## Crates
 
@@ -71,6 +76,7 @@ Command line:
 cargo run -p ironsmb-cli -- ls '\\fs.example.com\data\reports' -u 'EXAMPLE\alice' -p '...'
 cargo run -p ironsmb-cli -- info '\\localhost\IPC$' --sspi system   # Windows: as the current user
 cargo run -p ironsmb-cli -- shares '\\localhost' --sspi system
+cargo run -p ironsmb-cli -- watch '\\localhost\D$\projects' --sspi system
 cargo run -p ironsmb-cli -- resolve '\\example.com\namespace\link\file.txt' -u 'EXAMPLE\alice' -p '...'
 ```
 
@@ -102,15 +108,17 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 
 ## Known limitations
 
-- Oplocks and leases, durable and persistent handles, multichannel, SMB Direct (RDMA), QUIC transport,
-  compression and change notifications are not implemented.
+- Durable and persistent handles, multichannel, SMB Direct (RDMA), QUIC transport, compression and
+  directory leases are not implemented.
+- The client caches no data or handles: it holds oplocks and leases for the application to use, and
+  acknowledges breaks at once.
 - DFS: domain-based namespaces need the domain and DC referrals of [MS-DFSC], which are not implemented
   (namespace servers can be named directly); referrals are not cached, and the first target is used.
 - DCE/RPC is limited to share enumeration, without RPC-level authentication.
 - Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
   supported yet, so elsewhere sspi-rs with explicit credentials is used.
 - Kerberos talks to the KDC over TCP or UDP; KDC proxy URLs are not supported.
-- The test server is meant for tests: NTLM only, no oplocks, and blocking file I/O.
+- The test server is meant for tests: NTLM only, simplified oplock and lease rules, and blocking file I/O.
 
 ## License
 

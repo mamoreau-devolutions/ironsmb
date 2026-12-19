@@ -167,6 +167,11 @@ pub struct ServerConfig {
     /// `STATUS_NETWORK_SESSION_EXPIRED` until the client reauthenticates ([MS-SMB2] 3.3.5.2.9). `None` (the
     /// default) never expires sessions.
     pub session_lifetime: Option<Duration>,
+    /// Grants leases (`SMB2_GLOBAL_CAP_LEASING`) for 2.1 and later.
+    pub leasing: bool,
+    /// How long an open waits for the holders of an oplock or a lease to acknowledge its break, before they
+    /// lose it ([MS-SMB2] 3.3.2.1: 35 seconds by default).
+    pub oplock_break_timeout: Duration,
     pub users: Vec<User>,
     pub shares: Vec<Share>,
 }
@@ -191,6 +196,8 @@ impl Default for ServerConfig {
             large_mtu: true,
             max_io_size: 8 * 1024 * 1024,
             session_lifetime: None,
+            leasing: true,
+            oplock_break_timeout: Duration::from_secs(35),
             users: Vec::new(),
             shares: Vec::new(),
         }

@@ -46,6 +46,11 @@ impl ConnectionInfo {
     pub fn supports_large_mtu(&self) -> bool {
         self.dialect != Dialect::SMB_2_0_2 && self.server_capabilities.contains(Capabilities::LARGE_MTU)
     }
+
+    /// `true` when the server grants leases on files (SMB 2.1 and later).
+    pub fn supports_leasing(&self) -> bool {
+        self.dialect != Dialect::SMB_2_0_2 && self.server_capabilities.contains(Capabilities::LEASING)
+    }
 }
 
 /// Client side of the NEGOTIATE exchange.
@@ -68,7 +73,7 @@ impl Negotiator {
         }
         let mut capabilities = Capabilities::empty();
         if config.dialects.iter().any(|d| *d >= Dialect::SMB_2_1) {
-            capabilities |= Capabilities::LARGE_MTU;
+            capabilities |= Capabilities::LARGE_MTU | Capabilities::LEASING;
         }
         if config.encryption != EncryptionMode::Disabled && config.dialects.iter().any(|d| d.is_smb3()) {
             capabilities |= Capabilities::ENCRYPTION;

@@ -10,20 +10,23 @@ use std::time::Instant;
 
 use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, SigningAlgorithm, transform_session_id};
 use ironsmb_pdu::fscc::{AccessMask, DirectoryEntry};
+use ironsmb_pdu::oplock::OplockBreakResponse;
 use ironsmb_pdu::{
-    Capabilities, Command, Dialect, ErrorResponse, FLAGS_OFFSET, FileId, FrameKind, Header, HeaderFlags, Message,
-    NtStatus, RequestBody, ResponseBody, SecurityMode, chain_compound, split_compound, transport_frame,
-    transport_frame_len,
+    Capabilities, Command, CreateRequest, Dialect, ErrorResponse, FLAGS_OFFSET, FileId, FrameKind, Header, HeaderFlags,
+    Message, NtStatus, OutputBufferResponse, RequestBody, ResponseBody, SecurityMode, UNSOLICITED_MESSAGE_ID,
+    chain_compound, split_compound, transport_frame, transport_frame_len,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedReadHalf;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, trace, warn};
 
 use crate::auth::Acceptor;
 use crate::config::{ServerConfig, Share};
 use crate::locks::{LockTable, Range};
+use crate::notify::{Change, ChangeHub, Watch};
+use crate::oplocks::{Notice, OplockTable};
 use crate::pipe::SrvsvcPipe;
 
 /// Credits the server lets a client hold.
@@ -37,6 +40,11 @@ pub(crate) struct Disconnect(pub(crate) &'static str);
 pub(crate) enum Fail {
     Status(NtStatus),
     Disconnect(&'static str),
+    /// A CREATE has to wait for oplock or lease breaks on `path`, until `deadline` at the latest.
+    Wait {
+        path: PathBuf,
+        deadline: Instant,
+    },
 }
 
 impl From<NtStatus> for Fail {
@@ -81,18 +89,40 @@ impl Reply {
     }
 }
 
-/// A LOCK request waiting for its range ([MS-SMB2] 3.3.4.2).
-pub(crate) struct PendingLock {
+/// A request that got an interim response and is completed later ([MS-SMB2] 3.3.4.2).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AsyncRequest {
+    pub(crate) command: Command,
     pub(crate) async_id: u64,
     pub(crate) message_id: u64,
     pub(crate) session_id: u64,
     pub(crate) tree_id: u32,
     pub(crate) file_id: FileId,
-    pub(crate) path: PathBuf,
-    pub(crate) range: Range,
     pub(crate) encrypted: bool,
     pub(crate) signed: bool,
     pub(crate) credit_charge: u16,
+}
+
+/// A LOCK request waiting for its range.
+pub(crate) struct PendingLock {
+    pub(crate) request: AsyncRequest,
+    pub(crate) path: PathBuf,
+    pub(crate) range: Range,
+}
+
+/// A CREATE waiting for oplock or lease breaks.
+pub(crate) struct PendingCreate {
+    pub(crate) request: AsyncRequest,
+    pub(crate) create: CreateRequest,
+    pub(crate) dfs_operation: bool,
+    pub(crate) path: PathBuf,
+    pub(crate) deadline: Instant,
+}
+
+/// A CHANGE_NOTIFY request waiting for changes.
+pub(crate) struct PendingNotify {
+    pub(crate) request: AsyncRequest,
+    pub(crate) output_buffer_length: u32,
 }
 
 /// Result of NEGOTIATE.
@@ -157,6 +187,8 @@ pub(crate) struct Open {
     pub(crate) search: Option<Search>,
     /// Named pipe state, for opens on `IPC$`.
     pub(crate) pipe: Option<SrvsvcPipe>,
+    /// Change notification state of a directory, from its first CHANGE_NOTIFY.
+    pub(crate) watch: Option<Watch>,
 }
 
 /// State of a directory enumeration.
@@ -197,6 +229,10 @@ pub(crate) struct Connection {
     pub(crate) id: u64,
     pub(crate) locks: Arc<LockTable>,
     pub(crate) pending_locks: Vec<PendingLock>,
+    pub(crate) changes: ChangeHub,
+    pub(crate) pending_notifies: Vec<PendingNotify>,
+    pub(crate) oplocks: Arc<OplockTable>,
+    pub(crate) pending_creates: Vec<PendingCreate>,
     next_async_id: u64,
     /// The frame being handled holds more than one request.
     pub(crate) in_compound: bool,
@@ -206,15 +242,25 @@ pub(crate) async fn serve(
     stream: TcpStream,
     config: Arc<ServerConfig>,
     locks: Arc<LockTable>,
+    changes: ChangeHub,
+    oplocks: Arc<OplockTable>,
     id: u64,
 ) -> io::Result<()> {
-    let mut connection = Connection::new(config, Arc::clone(&locks), id);
-    let result = run(stream, &mut connection, &locks).await;
+    let notices = oplocks.add_connection(id);
+    let mut connection = Connection::new(config, Arc::clone(&locks), changes, Arc::clone(&oplocks), id);
+    let result = run(stream, &mut connection, &locks, notices).await;
     locks.release(id, None);
+    oplocks.remove_connection(id);
     result
 }
 
-async fn run(stream: TcpStream, connection: &mut Connection, locks: &LockTable) -> io::Result<()> {
+async fn run(
+    stream: TcpStream,
+    connection: &mut Connection,
+    locks: &LockTable,
+    mut notices: mpsc::UnboundedReceiver<Notice>,
+) -> io::Result<()> {
+    let oplocks = Arc::clone(&connection.oplocks);
     let (mut reader, mut writer) = stream.into_split();
     // Reading in its own task keeps `select!` from dropping a half-read frame.
     let (tx, mut frames) = mpsc::channel(4);
@@ -228,23 +274,27 @@ async fn run(stream: TcpStream, connection: &mut Connection, locks: &LockTable) 
         }
     });
     let _abort = AbortOnDrop(reader_task);
+    let mut changes = connection.changes.subscribe();
 
     loop {
         let released = locks.released();
         tokio::pin!(released);
         released.as_mut().enable();
+        let oplocks_changed = oplocks.changed();
+        tokio::pin!(oplocks_changed);
+        oplocks_changed.as_mut().enable();
 
-        let mut responses = Vec::new();
-        match connection.retry_pending_locks() {
-            Ok(frames) => responses.extend(frames),
+        let responses = match connection.complete_pending() {
+            Ok(frames) => frames,
             Err(Disconnect(reason)) => {
                 debug!(reason, "closing connection");
                 return Ok(());
             }
-        }
+        };
         for response in responses {
             write_response(&mut writer, &response).await?;
         }
+        let create_deadline = connection.pending_creates.iter().map(|p| p.deadline).min();
 
         tokio::select! {
             frame = frames.recv() => {
@@ -261,7 +311,33 @@ async fn run(stream: TcpStream, connection: &mut Connection, locks: &LockTable) 
                 }
             }
             () = &mut released, if !connection.pending_locks.is_empty() => {}
+            () = &mut oplocks_changed, if create_deadline.is_some() => {}
+            () = sleep_until_or_never(create_deadline) => {}
+            notice = notices.recv() => {
+                if let Some(notice) = notice {
+                    match connection.encode_notice(&notice) {
+                        Ok(Some(frame)) => write_response(&mut writer, &frame).await?,
+                        Ok(None) => {}
+                        Err(Disconnect(reason)) => {
+                            debug!(reason, "closing connection");
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            change = changes.recv() => match change {
+                Ok(change) => connection.record_change(&change),
+                Err(broadcast::error::RecvError::Lagged(_)) => connection.lose_changes(),
+                Err(broadcast::error::RecvError::Closed) => {}
+            },
         }
+    }
+}
+
+async fn sleep_until_or_never(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -292,11 +368,21 @@ async fn read_frame(stream: &mut OwnedReadHalf) -> io::Result<Option<Vec<u8>>> {
 }
 
 impl Connection {
-    fn new(config: Arc<ServerConfig>, locks: Arc<LockTable>, id: u64) -> Self {
+    fn new(
+        config: Arc<ServerConfig>,
+        locks: Arc<LockTable>,
+        changes: ChangeHub,
+        oplocks: Arc<OplockTable>,
+        id: u64,
+    ) -> Self {
         Self {
             id,
             locks,
+            oplocks,
+            pending_creates: Vec::new(),
             pending_locks: Vec::new(),
+            changes,
+            pending_notifies: Vec::new(),
             next_async_id: 1,
             in_compound: false,
             config,
@@ -322,6 +408,174 @@ impl Connection {
         id
     }
 
+    /// The interim response of a request completed later, and the request to complete.
+    pub(crate) fn go_async(
+        &mut self,
+        header: &Header,
+        command: Command,
+        file_id: FileId,
+        encrypted: bool,
+    ) -> (AsyncRequest, Reply) {
+        let async_id = self.allocate_async_id();
+        debug!(async_id, message_id = header.message_id, ?command, "pending");
+        let request = AsyncRequest {
+            command,
+            async_id,
+            message_id: header.message_id,
+            session_id: header.session_id,
+            tree_id: header.tree_id,
+            file_id,
+            encrypted,
+            signed: header.flags.contains(HeaderFlags::SIGNED),
+            credit_charge: header.credit_charge,
+        };
+        let mut reply = Reply::with_status(NtStatus::PENDING, ResponseBody::Error(ErrorResponse::default()));
+        reply.async_id = Some(async_id);
+        (request, reply)
+    }
+
+    fn open_exists(&self, request: &AsyncRequest) -> bool {
+        self.sessions
+            .get(&request.session_id)
+            .and_then(|s| s.opens.get(&request.file_id.volatile))
+            .is_some()
+    }
+
+    /// Completes the pending requests that can be: returns the response frames.
+    fn complete_pending(&mut self) -> Result<Vec<Vec<u8>>, Disconnect> {
+        let mut frames = self.retry_pending_locks()?;
+        frames.extend(self.complete_notifies()?);
+        frames.extend(self.retry_pending_creates()?);
+        Ok(frames)
+    }
+
+    /// Runs again the CREATEs whose breaks were acknowledged or timed out.
+    fn retry_pending_creates(&mut self) -> Result<Vec<Vec<u8>>, Disconnect> {
+        let now = Instant::now();
+        let mut frames = Vec::new();
+        let mut index = 0;
+        while index < self.pending_creates.len() {
+            let mut pending = self.pending_creates.remove(index);
+            if pending.deadline <= now {
+                self.oplocks.expire(&pending.path, now);
+            }
+            let request = pending.request;
+            let result = self.create(
+                request.session_id,
+                request.tree_id,
+                &pending.create,
+                pending.dfs_operation,
+                true,
+            );
+            let (status, body) = match result {
+                Ok(reply) => (reply.status, reply.body),
+                Err(Fail::Status(status)) => (status, ResponseBody::Error(ErrorResponse::default())),
+                Err(Fail::Disconnect(reason)) => return Err(Disconnect(reason)),
+                Err(Fail::Wait { path, deadline }) => {
+                    pending.path = path;
+                    pending.deadline = deadline;
+                    self.pending_creates.insert(index, pending);
+                    index += 1;
+                    continue;
+                }
+            };
+            debug!(async_id = request.async_id, %status, "pending create completed");
+            if let Some(frame) = self.complete_async(&request, status, body)? {
+                frames.push(frame);
+            }
+        }
+        Ok(frames)
+    }
+
+    /// An oplock or lease break notification ([MS-SMB2] 3.3.4.6, 3.3.4.7): not signed, encrypted when the open
+    /// needs it.
+    fn encode_notice(&self, notice: &Notice) -> Result<Option<Vec<u8>>, Disconnect> {
+        let session = self.sessions.get(&notice.session_id).filter(|s| s.is_valid());
+        let encrypt = notice.encrypt && session.is_some_and(|s| s.keys.is_some());
+        let header = Header {
+            credit_charge: 0,
+            status: NtStatus::SUCCESS,
+            command: Command::OplockBreak as u16,
+            credits: 0,
+            flags: HeaderFlags::empty(),
+            next_command: 0,
+            message_id: UNSOLICITED_MESSAGE_ID,
+            async_id: 0,
+            tree_id: 0,
+            // Lease breaks carry no session ([MS-SMB2] 3.3.4.7).
+            session_id: match notice.body {
+                OplockBreakResponse::Oplock(_) => notice.session_id,
+                _ => 0,
+            },
+            signature: [0; 16],
+        };
+        let bytes = Message::response(header, ResponseBody::OplockBreak(notice.body))
+            .encode()
+            .map_err(|_| Disconnect("failed to encode a break notification"))?;
+        self.seal(
+            vec![Outgoing { bytes, sign: None }],
+            encrypt.then_some(notice.session_id),
+        )
+        .map(Some)
+    }
+
+    /// Buffers a change in the watches it concerns.
+    fn record_change(&mut self, change: &Change) {
+        for session in self.sessions.values_mut() {
+            for open in session.opens.values_mut() {
+                if let Some(watch) = open.watch.as_mut() {
+                    watch.record(change);
+                }
+            }
+        }
+    }
+
+    /// Changes were missed: every watch reports an overflow.
+    fn lose_changes(&mut self) {
+        warn!("change notifications lost");
+        for session in self.sessions.values_mut() {
+            for open in session.opens.values_mut() {
+                if let Some(watch) = open.watch.as_mut() {
+                    watch.overflow = true;
+                    watch.buffered.clear();
+                }
+            }
+        }
+    }
+
+    /// Answers the CHANGE_NOTIFY requests whose watch has changes, and those whose handle was closed
+    /// (`STATUS_NOTIFY_CLEANUP`, [MS-SMB2] 3.3.5.10).
+    fn complete_notifies(&mut self) -> Result<Vec<Vec<u8>>, Disconnect> {
+        let mut frames = Vec::new();
+        let mut index = 0;
+        while index < self.pending_notifies.len() {
+            let pending = &self.pending_notifies[index];
+            let (request, output) = (pending.request, pending.output_buffer_length);
+            let watch = self
+                .sessions
+                .get_mut(&request.session_id)
+                .and_then(|s| s.opens.get_mut(&request.file_id.volatile))
+                .map(|open| open.watch.as_mut());
+            let (status, body) = match watch {
+                None => (
+                    NtStatus::NOTIFY_CLEANUP,
+                    ResponseBody::ChangeNotify(OutputBufferResponse::default()),
+                ),
+                Some(Some(watch)) if watch.has_news() => crate::handlers::notify_response(watch, output),
+                Some(_) => {
+                    index += 1;
+                    continue;
+                }
+            };
+            self.pending_notifies.remove(index);
+            debug!(async_id = request.async_id, %status, "change notify completed");
+            if let Some(frame) = self.complete_async(&request, status, body)? {
+                frames.push(frame);
+            }
+        }
+        Ok(frames)
+    }
+
     /// Grants the pending locks whose range is now free (and cancels those whose open is gone); returns the
     /// response frames.
     fn retry_pending_locks(&mut self) -> Result<Vec<Vec<u8>>, Disconnect> {
@@ -329,18 +583,14 @@ impl Connection {
         let mut index = 0;
         while index < self.pending_locks.len() {
             let pending = &self.pending_locks[index];
-            let open_exists = self
-                .sessions
-                .get(&pending.session_id)
-                .and_then(|s| s.opens.get(&pending.file_id.volatile))
-                .is_some();
+            let open_exists = self.open_exists(&pending.request);
             let status = if !open_exists {
                 NtStatus::CANCELLED
             } else if self.locks.try_lock(
                 &pending.path,
                 crate::locks::Owner {
                     connection: self.id,
-                    file: pending.file_id.volatile,
+                    file: pending.request.file_id.volatile,
                 },
                 &[pending.range],
             ) {
@@ -350,23 +600,33 @@ impl Connection {
                 continue;
             };
             let pending = self.pending_locks.remove(index);
-            debug!(async_id = pending.async_id, %status, "pending lock completed");
-            if let Some(frame) = self.complete_async(&pending, status)? {
+            debug!(async_id = pending.request.async_id, %status, "pending lock completed");
+            let body = if status == NtStatus::SUCCESS {
+                ResponseBody::Lock
+            } else {
+                ResponseBody::Error(ErrorResponse::default())
+            };
+            if let Some(frame) = self.complete_async(&pending.request, status, body)? {
                 frames.push(frame);
             }
         }
         Ok(frames)
     }
 
-    /// The final response of an asynchronous LOCK ([MS-SMB2] 3.3.4.2).
-    fn complete_async(&self, pending: &PendingLock, status: NtStatus) -> Result<Option<Vec<u8>>, Disconnect> {
+    /// The final response of an asynchronous request ([MS-SMB2] 3.3.4.2).
+    fn complete_async(
+        &self,
+        pending: &AsyncRequest,
+        status: NtStatus,
+        body: ResponseBody,
+    ) -> Result<Option<Vec<u8>>, Disconnect> {
         let Some(session) = self.sessions.get(&pending.session_id) else {
             return Ok(None);
         };
         let header = Header {
             credit_charge: pending.credit_charge,
             status,
-            command: Command::Lock as u16,
+            command: pending.command as u16,
             credits: 0,
             flags: HeaderFlags::ASYNC_COMMAND,
             next_command: 0,
@@ -375,11 +635,6 @@ impl Connection {
             tree_id: pending.tree_id,
             session_id: pending.session_id,
             signature: [0; 16],
-        };
-        let body = if status == NtStatus::SUCCESS {
-            ResponseBody::Lock
-        } else {
-            ResponseBody::Error(ErrorResponse::default())
         };
         let bytes = Message::response(header, body)
             .encode()
@@ -399,15 +654,21 @@ impl Connection {
             warn!(session_id = header.session_id, "bad signature on CANCEL");
             return Ok(None);
         }
-        let position = self.pending_locks.iter().position(|p| {
+        let matches = |p: &AsyncRequest| {
             p.session_id == header.session_id
                 && if header.is_async() {
                     p.async_id == header.async_id
                 } else {
                     p.message_id == header.message_id
                 }
-        });
-        let Some(position) = position else {
+        };
+        let request = if let Some(position) = self.pending_locks.iter().position(|p| matches(&p.request)) {
+            self.pending_locks.remove(position).request
+        } else if let Some(position) = self.pending_notifies.iter().position(|p| matches(&p.request)) {
+            self.pending_notifies.remove(position).request
+        } else if let Some(position) = self.pending_creates.iter().position(|p| matches(&p.request)) {
+            self.pending_creates.remove(position).request
+        } else {
             debug!(
                 message_id = header.message_id,
                 async_id = header.async_id,
@@ -415,9 +676,9 @@ impl Connection {
             );
             return Ok(None);
         };
-        let pending = self.pending_locks.remove(position);
-        debug!(async_id = pending.async_id, "lock cancelled");
-        self.complete_async(&pending, NtStatus::CANCELLED)
+        debug!(async_id = request.async_id, "request cancelled");
+        let body = ResponseBody::Error(ErrorResponse::default());
+        self.complete_async(&request, NtStatus::CANCELLED, body)
     }
 
     pub(crate) fn allocate_session_id(&mut self) -> u64 {
@@ -581,6 +842,7 @@ impl Connection {
                 Reply::with_status(status, ResponseBody::Error(ErrorResponse::default()))
             }
             Err(Fail::Disconnect(reason)) => return Err(Disconnect(reason)),
+            Err(Fail::Wait { .. }) => return Err(Disconnect("unexpected wait")),
         };
 
         let mut response_header = Header {
@@ -743,7 +1005,22 @@ impl Connection {
             RequestBody::TreeConnect(request) => self.tree_connect(sid, &request),
             RequestBody::TreeDisconnect => self.tree_disconnect(sid, tid),
             RequestBody::Create(request) => {
-                self.create(sid, tid, &request, header.flags.contains(HeaderFlags::DFS_OPERATIONS))
+                let dfs_operation = header.flags.contains(HeaderFlags::DFS_OPERATIONS);
+                let may_wait = !self.in_compound;
+                match self.create(sid, tid, &request, dfs_operation, may_wait) {
+                    Err(Fail::Wait { path, deadline }) => {
+                        let (pending, reply) = self.go_async(header, Command::Create, FileId::default(), encrypted);
+                        self.pending_creates.push(PendingCreate {
+                            request: pending,
+                            create: request,
+                            dfs_operation,
+                            path,
+                            deadline,
+                        });
+                        Ok(reply)
+                    }
+                    result => result,
+                }
             }
             RequestBody::Close(request) => self.close(sid, tid, file_id(request.file_id), request.flags),
             RequestBody::Flush(request) => self.flush(sid, tid, file_id(request.file_id)),
@@ -776,7 +1053,11 @@ impl Connection {
                 request.file_id = file_id(request.file_id);
                 self.set_info(sid, tid, &request)
             }
-            RequestBody::ChangeNotify(_) | RequestBody::OplockBreak(_) => Err(NtStatus::NOT_SUPPORTED.into()),
+            RequestBody::ChangeNotify(mut request) => {
+                request.file_id = file_id(request.file_id);
+                self.change_notify(header, encrypted, &request)
+            }
+            RequestBody::OplockBreak(request) => self.oplock_break(sid, tid, &request),
             RequestBody::Cancel => Err(NtStatus::INVALID_PARAMETER.into()),
         }
     }

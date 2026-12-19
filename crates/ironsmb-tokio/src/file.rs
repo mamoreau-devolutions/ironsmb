@@ -6,14 +6,18 @@ use std::time::SystemTime;
 
 use ironsmb_core::ReadCursor;
 pub use ironsmb_pdu::fscc::DirectoryEntry;
-use ironsmb_pdu::fscc::{FileAttributes, FileInformationClass, FileNetworkOpenInformation, FileTime, InfoType};
+use ironsmb_pdu::fscc::{
+    FileAttributes, FileInformationClass, FileNetworkOpenInformation, FileNotifyInformation, FileTime, InfoType,
+};
 use ironsmb_pdu::{
-    CloseFlags, CloseRequest, Command, CreateResponse, FileId, FlushRequest, IoctlFlags, IoctlRequest, LockElement,
-    LockFlags, LockRequest, NtStatus, QueryDirectoryFlags, QueryDirectoryRequest, QueryInfoRequest, ReadRequest,
-    RequestBody, ResponseBody, SetInfoRequest, WriteFlags, WriteRequest,
+    ChangeNotifyFlags, ChangeNotifyRequest, CloseFlags, CloseRequest, Command, CompletionFilter, CreateResponse,
+    FileId, FlushRequest, IoctlFlags, IoctlRequest, LockElement, LockFlags, LockRequest, NtStatus, QueryDirectoryFlags,
+    QueryDirectoryRequest, QueryInfoRequest, ReadRequest, RequestBody, ResponseBody, SetInfoRequest, WriteFlags,
+    WriteRequest,
 };
 use tokio::task::JoinSet;
 
+use crate::oplock::{Caching, OpenRecord};
 use crate::tree::Tree;
 use crate::{Error, Result};
 
@@ -21,6 +25,17 @@ use crate::{Error, Result};
 const PIPELINE_DEPTH: usize = 4;
 /// Output buffer of QUERY_DIRECTORY requests.
 const DIRECTORY_BUFFER: u32 = 65536;
+/// Output buffer of CHANGE_NOTIFY requests.
+const NOTIFY_BUFFER: u32 = 65536;
+
+/// Changes reported by one CHANGE_NOTIFY ([`File::change_notify`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DirectoryChanges {
+    pub changes: Vec<FileNotifyInformation>,
+    /// More changes happened than the server could report (`STATUS_NOTIFY_ENUM_DIR`): list the directory
+    /// again to find out what changed.
+    pub overflow: bool,
+}
 
 /// Attributes, times and size of a file or directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +113,8 @@ impl From<FileNetworkOpenInformation> for Metadata {
 struct Handle {
     tree: Tree,
     file_id: FileId,
+    /// Oplock or lease state, for opens that hold one.
+    record: Option<Arc<OpenRecord>>,
 }
 
 impl Handle {
@@ -146,10 +163,11 @@ impl Handle {
             flags: CloseFlags::empty(),
             file_id: self.file_id,
         };
-        self.tree
-            .send(RequestBody::Close(request), 0)
-            .await?
-            .check(Command::Close)?;
+        let response = self.tree.send(RequestBody::Close(request), 0).await;
+        if self.record.is_some() {
+            self.tree.session().client().connection().unregister_open(self.file_id);
+        }
+        response?.check(Command::Close)?;
         Ok(())
     }
 }
@@ -171,6 +189,7 @@ impl File {
             handle: Handle {
                 tree,
                 file_id: response.file_id,
+                record: None,
             },
             closed: Arc::new(AtomicBool::new(false)),
         }
@@ -178,6 +197,15 @@ impl File {
 
     pub fn file_id(&self) -> FileId {
         self.handle.file_id
+    }
+
+    pub(crate) fn set_record(&mut self, record: Arc<OpenRecord>) {
+        self.handle.record = Some(record);
+    }
+
+    /// The oplock or lease the open holds now: what it was granted, lowered by the breaks since.
+    pub fn caching(&self) -> Caching {
+        self.handle.record.as_ref().map(|r| r.caching()).unwrap_or_default()
     }
 
     pub fn tree(&self) -> &Tree {
@@ -448,6 +476,42 @@ impl File {
             _ => Err(Error::Status {
                 command: Command::Ioctl,
                 status: response.header.status,
+            }),
+        }
+    }
+
+    /// Waits for changes in this directory (and its subdirectories with `watch_tree`) that match `filter`
+    /// ([MS-SMB2] 3.2.4.21). The server keeps collecting changes between calls on the same handle, so calling
+    /// it again right away misses nothing. Dropping the future cancels the request.
+    pub async fn change_notify(&self, filter: CompletionFilter, watch_tree: bool) -> Result<DirectoryChanges> {
+        let output = NOTIFY_BUFFER.min(self.handle.tree.session().client().limits().max_transact);
+        let request = ChangeNotifyRequest {
+            flags: if watch_tree {
+                ChangeNotifyFlags::WATCH_TREE
+            } else {
+                ChangeNotifyFlags::empty()
+            },
+            output_buffer_length: output,
+            file_id: self.handle.file_id,
+            completion_filter: filter,
+        };
+        let response = self
+            .handle
+            .tree
+            .send(RequestBody::ChangeNotify(request), output as usize)
+            .await?;
+        match (response.header.status, response.body) {
+            (NtStatus::NOTIFY_ENUM_DIR, _) => Ok(DirectoryChanges {
+                changes: Vec::new(),
+                overflow: true,
+            }),
+            (NtStatus::SUCCESS, ResponseBody::ChangeNotify(body)) => Ok(DirectoryChanges {
+                changes: FileNotifyInformation::decode_list(&body.buffer)?,
+                overflow: false,
+            }),
+            (status, _) => Err(Error::Status {
+                command: Command::ChangeNotify,
+                status,
             }),
         }
     }

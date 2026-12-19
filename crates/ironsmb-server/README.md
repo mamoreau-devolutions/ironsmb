@@ -18,7 +18,14 @@ implements the commands a file client needs.
 - DFS roots (`Share::with_dfs_link`): paths under a link get `STATUS_PATH_NOT_COVERED`, and referrals point to
   the link targets.
 - The `srvsvc` named pipe on `IPC$`, with DCE/RPC `NetrShareEnum` at level 1.
-- No oplocks, leases, durable handles, change notifications or security descriptors.
+- CHANGE_NOTIFY: changes made through the server, by any connection, reach the watching directory handles.
+- Oplocks and leases (versions 1 and 2), shared by every connection: an open of a cached file breaks the
+  holders' write caching and waits for their acknowledgment (`ServerConfig::oplock_break_timeout`), and a
+  write breaks the other opens' read caching. The rules are a simplified version of [MS-FSA]'s: share modes
+  do not break handle caching, and directories get no leases.
+- No durable handles or security descriptors.
+
+[MS-FSA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/
 
 ```rust,no_run
 use ironsmb_server::{Server, ServerConfig, Share, User};

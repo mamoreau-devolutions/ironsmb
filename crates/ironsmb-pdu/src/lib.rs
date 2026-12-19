@@ -10,6 +10,7 @@ mod io;
 mod ioctl;
 mod message;
 mod negotiate;
+pub mod oplock;
 mod query;
 pub mod rpc;
 mod session;

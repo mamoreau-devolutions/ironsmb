@@ -6,6 +6,8 @@ mod connection;
 mod fs;
 mod handlers;
 mod locks;
+mod notify;
+mod oplocks;
 mod pipe;
 mod server;
 

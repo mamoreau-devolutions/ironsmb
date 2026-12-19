@@ -3,6 +3,7 @@
 use ironsmb_core::{DecodeError, DecodeResult, EncodeResult, ReadCursor, WriteBuf, align_up};
 
 use crate::header::{HEADER_SIZE, NEXT_COMMAND_OFFSET};
+use crate::oplock::{OplockBreakRequest, OplockBreakResponse};
 use crate::session::EmptyBody;
 use crate::{
     ChangeNotifyRequest, CloseRequest, CloseResponse, Command, CreateRequest, CreateResponse, ErrorResponse,
@@ -34,7 +35,7 @@ pub enum RequestBody {
     QueryInfo(QueryInfoRequest),
     SetInfo(SetInfoRequest),
     /// OPLOCK_BREAK acknowledgment, kept as raw body bytes.
-    OplockBreak(Vec<u8>),
+    OplockBreak(OplockBreakRequest),
 }
 
 impl RequestBody {
@@ -79,7 +80,7 @@ impl RequestBody {
             Self::ChangeNotify(b) => b.encode_body(dst),
             Self::QueryInfo(b) => b.encode_body(dst)?,
             Self::SetInfo(b) => b.encode_body(dst)?,
-            Self::OplockBreak(raw) => dst.write_slice(raw),
+            Self::OplockBreak(b) => b.encode_body(dst),
         }
         Ok(())
     }
@@ -119,7 +120,7 @@ impl RequestBody {
             Command::ChangeNotify => Self::ChangeNotify(ChangeNotifyRequest::decode_body(src)?),
             Command::QueryInfo => Self::QueryInfo(QueryInfoRequest::decode_body(message, src)?),
             Command::SetInfo => Self::SetInfo(SetInfoRequest::decode_body(message, src)?),
-            Command::OplockBreak => Self::OplockBreak(src.remaining().to_vec()),
+            Command::OplockBreak => Self::OplockBreak(OplockBreakRequest::decode_body(src)?),
         })
     }
 }
@@ -145,7 +146,7 @@ pub enum ResponseBody {
     QueryInfo(OutputBufferResponse),
     SetInfo,
     /// Oplock or lease break notification or response, kept as raw body bytes.
-    OplockBreak(Vec<u8>),
+    OplockBreak(OplockBreakResponse),
     /// An error response, for any command.
     Error(ErrorResponse),
 }
@@ -166,7 +167,7 @@ impl ResponseBody {
             Self::Ioctl(b) => b.encode_body(dst)?,
             Self::QueryDirectory(b) | Self::ChangeNotify(b) | Self::QueryInfo(b) => b.encode_body(dst)?,
             Self::SetInfo => SetInfoResponse.encode_body(dst),
-            Self::OplockBreak(raw) => dst.write_slice(raw),
+            Self::OplockBreak(b) => b.encode_body(dst),
             Self::Error(b) => b.encode_body(dst)?,
         }
         Ok(())
@@ -239,7 +240,7 @@ impl ResponseBody {
                 SetInfoResponse::decode_body(src)?;
                 Self::SetInfo
             }
-            Command::OplockBreak => Self::OplockBreak(src.remaining().to_vec()),
+            Command::OplockBreak => Self::OplockBreak(OplockBreakResponse::decode_body(src)?),
             Command::Cancel => {
                 return Err(DecodeError::invalid_field(
                     "Response",

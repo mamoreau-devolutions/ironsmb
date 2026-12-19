@@ -31,6 +31,7 @@ Wire formats of [MS-SMB2] section 2 and [MS-FSCC]:
 - `dfs`: DFS referral requests and responses ([MS-DFSC] 2.2)
 - `rpc`: connection-oriented DCE/RPC PDUs (bind, request, response, fault) and the NDR of srvsvc
   `NetrShareEnum`
+- `oplock`: lease create contexts and OPLOCK_BREAK notifications, acknowledgments and responses
 
 ## ironsmb-crypto
 
@@ -76,12 +77,20 @@ credentials). Kerberos steps may block on the KDC, so the driver runs them on a 
 - `DfsResolver`: referral requests over `IPC$` and one session per server, following links until a share
   that is not DFS, or the DFS root itself, holds the path.
 - `rpc`: DCE/RPC over a named pipe with `FSCTL_PIPE_TRANSCEIVE` and reads, for `Session::list_shares`.
+- Oplocks and leases: opens granted one are registered with their connection. The reader task matches break
+  notifications (`MessageId` 0xFFFFFFFFFFFFFFFF) to them by `FileId` or lease key, updates their state and
+  sends the acknowledgment from a spawned task; a break that arrives before its CREATE response reached the
+  caller is kept for a moment.
+- Cancel ordering: the CANCEL of a dropped request is queued and written before the next request, so a
+  cancelled CHANGE_NOTIFY cannot be completed by what a later request changes.
 
 ## ironsmb-server
 
 A test server: a Tokio listener, one task per connection processing its requests in order, plus a lock
 table shared by the connections. A blocked LOCK stays pending in its connection, which tries it again each
-time a lock is released. It negotiates
+time a lock is released. Two more shared tables work the same way: change notifications (a broadcast of the
+changes made through the server, buffered by each watching handle) and oplocks and leases (a CREATE that has
+to wait for breaks stays pending; break notifications reach the holder's connection through a channel). It negotiates
 every dialect (with configurable signing algorithms and ciphers), authenticates users with the sspi-rs
 Negotiate acceptor (NTLM), signs and encrypts per session or per share, and serves directories with
 `std::fs`, confining paths to the share. It exists so the client can be tested end to end in CI without a

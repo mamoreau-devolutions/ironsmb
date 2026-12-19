@@ -622,6 +622,75 @@ impl FileFsAttributeInformation {
     }
 }
 
+/// `Action` of a [`FileNotifyInformation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileAction(pub u32);
+
+impl FileAction {
+    pub const ADDED: Self = Self(1);
+    pub const REMOVED: Self = Self(2);
+    pub const MODIFIED: Self = Self(3);
+    pub const RENAMED_OLD_NAME: Self = Self(4);
+    pub const RENAMED_NEW_NAME: Self = Self(5);
+}
+
+/// FILE_NOTIFY_INFORMATION ([MS-FSCC] 2.7.1): one change reported by CHANGE_NOTIFY.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileNotifyInformation {
+    pub action: FileAction,
+    /// Name relative to the watched directory, `\`-separated.
+    pub file_name: String,
+}
+
+impl FileNotifyInformation {
+    const CTX: &'static str = "FileNotifyInformation";
+
+    /// Encodes a chain of entries, each padded to 4 bytes.
+    pub fn encode_list(entries: &[Self]) -> EncodeResult<Vec<u8>> {
+        let mut dst = WriteBuf::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let start = dst.len();
+            let name: Vec<u8> = entry.file_name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let len = align_up(12 + name.len(), 4);
+            let next = if index + 1 == entries.len() { 0 } else { len };
+            dst.write_u32(len_u32(Self::CTX, next)?);
+            dst.write_u32(entry.action.0);
+            dst.write_u32(len_u32(Self::CTX, name.len())?);
+            dst.write_slice(&name);
+            dst.write_zeroes(start + len - dst.len());
+        }
+        Ok(dst.into_inner())
+    }
+
+    pub fn decode_list(buffer: &[u8]) -> DecodeResult<Vec<Self>> {
+        let mut entries = Vec::new();
+        let mut offset = 0usize;
+        while offset < buffer.len() {
+            let mut src = ReadCursor::new(buffer.get(offset..).unwrap_or_default());
+            let next = src.read_u32()? as usize;
+            let action = FileAction(src.read_u32()?);
+            let len = src.read_u32()? as usize;
+            let name = src.read_slice(len)?;
+            entries.push(Self {
+                action,
+                file_name: ironsmb_core::from_utf16le(Self::CTX, name)?,
+            });
+            if next == 0 {
+                break;
+            }
+            if !next.is_multiple_of(4) || next < 12 {
+                return Err(DecodeError::invalid_field(
+                    Self::CTX,
+                    "NextEntryOffset",
+                    "misaligned or too small",
+                ));
+            }
+            offset += next;
+        }
+        Ok(entries)
+    }
+}
+
 /// One entry of a directory listing, for any of the directory information classes.
 ///
 /// Fields that a class does not carry are left at their default value.
@@ -832,6 +901,25 @@ pub mod fsctl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notify_information_round_trip() {
+        let entries = vec![
+            FileNotifyInformation {
+                action: FileAction::RENAMED_OLD_NAME,
+                file_name: "a.txt".to_owned(),
+            },
+            FileNotifyInformation {
+                action: FileAction::RENAMED_NEW_NAME,
+                file_name: "dir\\b.txt".to_owned(),
+            },
+        ];
+        let bytes = FileNotifyInformation::encode_list(&entries).expect("encode");
+        assert_eq!(&bytes[..4], &24u32.to_le_bytes(), "12 + 10 bytes padded to 24");
+        assert!(bytes.len().is_multiple_of(4));
+        assert_eq!(FileNotifyInformation::decode_list(&bytes).expect("decode"), entries);
+        assert!(FileNotifyInformation::decode_list(&[]).expect("empty").is_empty());
+    }
 
     #[test]
     fn filetime_conversion() {

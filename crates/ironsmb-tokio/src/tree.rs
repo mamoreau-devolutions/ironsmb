@@ -7,13 +7,15 @@ use ironsmb_pdu::fscc::{
     AccessMask, CreateDisposition, CreateOptions, FileAttributes, FileFsFullSizeInformation, FileRenameInformation,
     FsInformationClass, ImpersonationLevel, InfoType, OplockLevel, ShareAccess,
 };
+use ironsmb_pdu::oplock::{LeaseContext, LeaseKey, LeaseState};
 use ironsmb_pdu::{
-    Command, CreateRequest, HeaderFlags, RequestBody, ResponseBody, ShareCapabilities, ShareFlags, ShareType,
-    TreeConnectResponse,
+    Command, CompletionFilter, CreateContext, CreateRequest, CreateResponse, HeaderFlags, RequestBody, ResponseBody,
+    ShareCapabilities, ShareFlags, ShareType, TreeConnectResponse, find_create_context,
 };
 
 use crate::client::Session;
-use crate::file::{DirectoryEntry, File, Metadata};
+use crate::file::{DirectoryChanges, DirectoryEntry, File, Metadata};
+use crate::oplock::{Caching, OpenRecord, new_lease_key};
 use crate::{Error, Result};
 
 /// How to open a file or directory, in the style of [`std::fs::OpenOptions`].
@@ -24,6 +26,11 @@ pub struct OpenOptions {
     pub disposition: CreateDisposition,
     pub options: CreateOptions,
     pub attributes: FileAttributes,
+    /// Oplock to ask for ([`OpenOptions::oplock`]).
+    pub oplock: OplockLevel,
+    /// Lease to ask for ([`OpenOptions::lease`]), which takes precedence over `oplock` when the server supports
+    /// leases.
+    pub lease: Option<(LeaseKey, LeaseState)>,
 }
 
 impl Default for OpenOptions {
@@ -41,7 +48,27 @@ impl OpenOptions {
             disposition: CreateDisposition::OPEN,
             options: CreateOptions::empty(),
             attributes: FileAttributes::empty(),
+            oplock: OplockLevel::NONE,
+            lease: None,
         }
+    }
+
+    /// Asks for an oplock: `BATCH`, `EXCLUSIVE` or `II`. The server may grant less; see [`File::caching`].
+    pub fn oplock(mut self, level: OplockLevel) -> Self {
+        self.oplock = level;
+        self
+    }
+
+    /// Asks for a lease with a new random key, which every open made with these options shares. Leases need
+    /// SMB 2.1 or later and a server that supports them; otherwise the `oplock` is asked for instead.
+    pub fn lease(self, state: LeaseState) -> Self {
+        self.lease_with_key(new_lease_key(), state)
+    }
+
+    /// Asks for a lease with the given key: opens of a file with the same key share one lease.
+    pub fn lease_with_key(mut self, key: LeaseKey, state: LeaseState) -> Self {
+        self.lease = Some((key, state));
+        self
     }
 
     /// Read access (data, attributes and extended attributes).
@@ -204,8 +231,22 @@ impl Tree {
     /// Opens a file or directory (`path` is relative to the share; `/` and `\` are accepted).
     pub async fn open(&self, path: &str, options: &OpenOptions) -> Result<File> {
         let name = normalize_share_path(path).map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let info = self.session.client().connection_info();
+        let (requested_oplock_level, contexts) = match options.lease {
+            Some((key, state)) if info.supports_leasing() => {
+                let lease = LeaseContext {
+                    key,
+                    state,
+                    v2: info.dialect.is_smb3(),
+                    ..LeaseContext::default()
+                };
+                let context = CreateContext::new(CreateContext::REQUEST_LEASE, lease.encode());
+                (OplockLevel::LEASE, vec![context])
+            }
+            _ => (options.oplock, Vec::new()),
+        };
         let request = CreateRequest {
-            requested_oplock_level: OplockLevel::NONE,
+            requested_oplock_level,
             impersonation_level: ImpersonationLevel::IMPERSONATION,
             desired_access: options.access,
             file_attributes: options.attributes,
@@ -222,7 +263,7 @@ impl Tree {
             } else {
                 name
             },
-            contexts: Vec::new(),
+            contexts,
         };
         let flags = if self.is_dfs() {
             HeaderFlags::DFS_OPERATIONS
@@ -243,7 +284,30 @@ impl Tree {
         let ResponseBody::Create(body) = response.body else {
             return Err(Error::protocol("unexpected CREATE response"));
         };
-        Ok(File::new(self.clone(), body))
+        let caching = granted_caching(&body);
+        let mut file = File::new(self.clone(), body);
+        if caching != Caching::None {
+            let record = OpenRecord::new(
+                file.file_id(),
+                self.session.session_id(),
+                self.inner.tree_id,
+                self.inner.encrypt,
+                caching,
+            );
+            self.session.client().connection().register_open(&record);
+            file.set_record(record);
+        }
+        Ok(file)
+    }
+
+    /// Watches a directory for changes (see [`File::change_notify`]).
+    pub async fn watch(&self, path: &str, filter: CompletionFilter, recursive: bool) -> Result<Watcher> {
+        let directory = self.open(path, &OpenOptions::new().read(true).directory(true)).await?;
+        Ok(Watcher {
+            directory,
+            filter,
+            recursive,
+        })
     }
 
     /// Creates a directory.
@@ -372,5 +436,46 @@ impl Tree {
             .await?
             .check(Command::TreeDisconnect)?;
         Ok(())
+    }
+}
+
+/// A directory being watched for changes ([`Tree::watch`]).
+#[derive(Debug)]
+pub struct Watcher {
+    directory: File,
+    filter: CompletionFilter,
+    recursive: bool,
+}
+
+impl Watcher {
+    /// Waits for the next changes.
+    pub async fn next(&self) -> Result<DirectoryChanges> {
+        self.directory.change_notify(self.filter, self.recursive).await
+    }
+
+    /// The open directory.
+    pub fn directory(&self) -> &File {
+        &self.directory
+    }
+
+    /// Stops watching.
+    pub async fn close(self) -> Result<()> {
+        self.directory.close().await
+    }
+}
+
+/// The oplock or lease a CREATE response grants.
+fn granted_caching(response: &CreateResponse) -> Caching {
+    match response.oplock_level {
+        OplockLevel::NONE => Caching::None,
+        OplockLevel::LEASE => find_create_context(&response.contexts, CreateContext::REQUEST_LEASE)
+            .and_then(|context| LeaseContext::decode(&context.data).ok())
+            .map(|lease| Caching::Lease {
+                key: lease.key,
+                state: lease.state,
+                epoch: lease.epoch,
+            })
+            .unwrap_or_default(),
+        level => Caching::Oplock(level),
     }
 }

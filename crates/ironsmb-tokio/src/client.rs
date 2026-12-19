@@ -85,6 +85,17 @@ impl Client {
         &self.info
     }
 
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    /// Oplock and lease breaks the server sends for the opens of this connection, from now on. The client
+    /// acknowledges them itself; this tells an application to drop what it cached ([`File::caching`](crate::File::caching)
+    /// shows the new state).
+    pub fn breaks(&self) -> tokio::sync::broadcast::Receiver<crate::Break> {
+        self.connection.subscribe_breaks()
+    }
+
     pub fn dialect(&self) -> Dialect {
         self.info.dialect
     }

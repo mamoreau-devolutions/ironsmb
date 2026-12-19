@@ -5,6 +5,7 @@ mod connection;
 mod dfs;
 mod error;
 mod file;
+mod oplock;
 mod rpc;
 mod transport;
 mod tree;
@@ -12,12 +13,13 @@ mod tree;
 pub use client::{Client, Session};
 pub use dfs::{DfsResolver, ResolvedPath};
 pub use error::{Error, Result};
-pub use file::{DirectoryEntry, File, Metadata};
+pub use file::{DirectoryChanges, DirectoryEntry, File, Metadata};
 pub use ironsmb_connector as connector;
 pub use ironsmb_connector::{ClientConfig, ConnectionInfo, Credentials, EncryptionMode, SessionInfo, UncPath};
 pub use ironsmb_pdu as pdu;
 pub use ironsmb_pdu::rpc::ShareInfo1;
-pub use tree::{OpenOptions, Tree};
+pub use oplock::{Break, Caching};
+pub use tree::{OpenOptions, Tree, Watcher};
 
 /// Connects to `\\server\share` (or `smb://server/share`), authenticates and connects to the share.
 pub async fn connect_share(unc: &str, credentials: &Credentials, config: ClientConfig) -> Result<Tree> {

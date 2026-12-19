@@ -21,7 +21,7 @@ ironsmb-crypto = { workspace = true } # public
 sspi = { version = "0.24", default-features = false }
 secrecy = "0.10"
 getrandom = "0.3"
-tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [lints]

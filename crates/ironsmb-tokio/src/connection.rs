@@ -2,20 +2,23 @@
 //! message id ([MS-SMB2] 3.2.4.1, 3.2.5.1).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use ironsmb_core::ReadCursor;
 use ironsmb_crypto::{EncryptionKey, Signer, transform_session_id};
+use ironsmb_pdu::fscc::OplockLevel;
+use ironsmb_pdu::oplock::{LeaseBreakAck, OplockBreak, OplockBreakRequest, OplockBreakResponse};
 use ironsmb_pdu::{
-    Command, FrameKind, Header, HeaderFlags, Message, NtStatus, RequestBody, ResponseBody, UNSOLICITED_MESSAGE_ID,
-    split_compound,
+    Command, FileId, FrameKind, Header, HeaderFlags, Message, NtStatus, RequestBody, ResponseBody,
+    UNSOLICITED_MESSAGE_ID, split_compound,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::oplock::{Break, Caching, OpenRecord};
 use crate::transport::{read_frame, write_frame};
 use crate::{Error, Result};
 
@@ -25,6 +28,11 @@ const CREDIT_UNIT: usize = 65536;
 const EXTRA_CREDITS: u32 = 8;
 /// Credit balance the client asks for: enough for a few pipelined 8 MiB requests.
 const TARGET_CREDITS: u32 = 512;
+/// Break events kept for slow subscribers.
+const BREAK_CHANNEL_CAPACITY: usize = 256;
+/// Breaks kept for opens whose CREATE response is still on its way.
+const MAX_EARLY_BREAKS: usize = 32;
+const EARLY_BREAK_LIFETIME: Duration = Duration::from_secs(2);
 
 /// Keys of a session, shared with the reader task.
 #[derive(Debug)]
@@ -98,6 +106,19 @@ struct State {
     pending: HashMap<u64, Pending>,
     sessions: HashMap<u64, Arc<SessionCrypto>>,
     closed: Option<String>,
+    /// CANCELs of dropped requests, written before the next request.
+    cancels: Vec<QueuedCancel>,
+    /// Opens that hold an oplock or a lease.
+    opens: HashMap<FileId, Weak<OpenRecord>>,
+    /// Breaks for opens not registered yet: their CREATE response may still be on its way to its caller.
+    early_breaks: VecDeque<(Instant, OplockBreakResponse)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueuedCancel {
+    message_id: u64,
+    session_id: u64,
+    encrypt: bool,
 }
 
 pub(crate) struct Inner {
@@ -107,6 +128,7 @@ pub(crate) struct Inner {
     reader: Mutex<Option<JoinHandle<()>>>,
     large_mtu: std::sync::atomic::AtomicBool,
     request_timeout: Mutex<Option<Duration>>,
+    breaks: broadcast::Sender<Break>,
 }
 
 impl Drop for Inner {
@@ -144,11 +166,15 @@ impl Connection {
                 pending: HashMap::new(),
                 sessions: HashMap::new(),
                 closed: None,
+                cancels: Vec::new(),
+                opens: HashMap::new(),
+                early_breaks: VecDeque::new(),
             }),
             credits_available: Notify::new(),
             reader: Mutex::new(None),
             large_mtu: std::sync::atomic::AtomicBool::new(false),
             request_timeout: Mutex::new(None),
+            breaks: broadcast::channel(BREAK_CHANNEL_CAPACITY).0,
         });
         let weak = Arc::downgrade(&inner);
         let task = tokio::spawn(async move {
@@ -160,8 +186,14 @@ impl Connection {
                     Err(e) => break format!("read failed: {e}"),
                 };
                 let Some(inner) = weak.upgrade() else { return };
-                if let Err(e) = inner.dispatch(frame) {
-                    break e;
+                match inner.dispatch(frame) {
+                    Ok(breaks) => {
+                        let connection = Self { inner };
+                        for notice in breaks {
+                            connection.handle_break(notice);
+                        }
+                    }
+                    Err(e) => break e,
                 }
             };
             if let Some(inner) = weak.upgrade() {
@@ -184,6 +216,149 @@ impl Connection {
             .request_timeout
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = timeout;
+    }
+
+    pub(crate) fn subscribe_breaks(&self) -> broadcast::Receiver<Break> {
+        self.inner.breaks.subscribe()
+    }
+
+    /// Registers an open that holds an oplock or a lease, to process its breaks.
+    pub(crate) fn register_open(&self, record: &Arc<OpenRecord>) {
+        let early = {
+            let mut state = self.inner.lock_state();
+            state.opens.retain(|_, open| open.strong_count() > 0);
+            state.opens.insert(record.file_id, Arc::downgrade(record));
+            std::mem::take(&mut state.early_breaks)
+        };
+        for (_, notice) in early {
+            self.handle_break(notice);
+        }
+    }
+
+    pub(crate) fn unregister_open(&self, file_id: FileId) {
+        self.inner.lock_state().opens.remove(&file_id);
+    }
+
+    /// Processes a break notification ([MS-SMB2] 3.2.5.19.1, 3.2.5.19.2).
+    fn handle_break(&self, notice: OplockBreakResponse) {
+        match notice {
+            OplockBreakResponse::Oplock(notification) => {
+                let record = self
+                    .inner
+                    .lock_state()
+                    .opens
+                    .get(&notification.file_id)
+                    .and_then(Weak::upgrade);
+                let Some(record) = record else {
+                    self.keep_early_break(notice);
+                    return;
+                };
+                let old = record.caching();
+                let level = notification.oplock_level;
+                record.set_caching(if level == OplockLevel::NONE {
+                    Caching::None
+                } else {
+                    Caching::Oplock(level)
+                });
+                tracing::debug!(file_id = ?notification.file_id, ?old, ?level, "oplock break");
+                let _ = self.inner.breaks.send(Break::Oplock {
+                    file_id: notification.file_id,
+                    new_level: level,
+                });
+                // A break from level II needs no acknowledgment.
+                if matches!(old, Caching::Oplock(OplockLevel::EXCLUSIVE | OplockLevel::BATCH)) {
+                    let ack = OplockBreakRequest::Oplock(OplockBreak {
+                        oplock_level: level,
+                        file_id: notification.file_id,
+                    });
+                    self.send_break_ack(ack, record);
+                }
+            }
+            OplockBreakResponse::LeaseNotification(notification) => {
+                let records: Vec<Arc<OpenRecord>> = self
+                    .inner
+                    .lock_state()
+                    .opens
+                    .values()
+                    .filter_map(Weak::upgrade)
+                    .filter(|r| r.lease_key() == Some(notification.lease_key))
+                    .collect();
+                let Some(first) = records.first().cloned() else {
+                    // No open uses the lease (any more): closing them was the acknowledgment.
+                    self.keep_early_break(notice);
+                    return;
+                };
+                for record in &records {
+                    record.set_caching(Caching::Lease {
+                        key: notification.lease_key,
+                        state: notification.new_state,
+                        epoch: notification.new_epoch,
+                    });
+                }
+                tracing::debug!(
+                    current = ?notification.current_state,
+                    new = ?notification.new_state,
+                    ack_required = notification.ack_required,
+                    "lease break"
+                );
+                let _ = self.inner.breaks.send(Break::Lease {
+                    key: notification.lease_key,
+                    current: notification.current_state,
+                    new: notification.new_state,
+                });
+                if notification.ack_required {
+                    let ack = OplockBreakRequest::Lease(LeaseBreakAck {
+                        lease_key: notification.lease_key,
+                        state: notification.new_state,
+                    });
+                    self.send_break_ack(ack, first);
+                }
+            }
+            OplockBreakResponse::Lease(_) => {
+                tracing::debug!("lease break response without a request");
+            }
+        }
+    }
+
+    fn keep_early_break(&self, notice: OplockBreakResponse) {
+        let mut state = self.inner.lock_state();
+        let now = Instant::now();
+        state
+            .early_breaks
+            .retain(|(received, _)| now.duration_since(*received) < EARLY_BREAK_LIFETIME);
+        if state.early_breaks.len() >= MAX_EARLY_BREAKS {
+            state.early_breaks.pop_front();
+        }
+        state.early_breaks.push_back((now, notice));
+    }
+
+    /// Sends an OPLOCK_BREAK acknowledgment on the open's session and tree ([MS-SMB2] 3.2.4.25 and 3.2.4.26).
+    fn send_break_ack(&self, ack: OplockBreakRequest, record: Arc<OpenRecord>) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let connection = self.clone();
+        runtime.spawn(async move {
+            let session = connection.inner.lock_state().sessions.get(&record.session_id).cloned();
+            let request = Request {
+                body: Cow::Owned(RequestBody::OplockBreak(ack)),
+                session_id: record.session_id,
+                tree_id: record.tree_id,
+                session: session.as_deref(),
+                encrypt: record.encrypt,
+                payload_size: 0,
+                flags: HeaderFlags::empty(),
+            };
+            match connection.send(request).await {
+                Ok(response) if response.header.status == NtStatus::SUCCESS => {}
+                Ok(response) => {
+                    // 3.2.5.19.3 and 3.2.5.19.4: the oplock or lease is gone.
+                    tracing::debug!(status = %response.header.status, "break acknowledgment refused");
+                    record.set_caching(Caching::None);
+                }
+                Err(error) => tracing::debug!(%error, "break acknowledgment failed"),
+            }
+        });
     }
 
     pub(crate) fn register_session(&self, session_id: u64, crypto: Arc<SessionCrypto>) {
@@ -244,6 +419,7 @@ impl Connection {
 
         // The writer lock keeps requests in message id order; tokio's mutex is fair.
         let mut writer = self.inner.writer.lock().await;
+        self.write_cancels(&mut **writer).await?;
         let (message_id, rx, credit_request) = loop {
             let notified = self.inner.credits_available.notified();
             {
@@ -285,16 +461,52 @@ impl Connection {
 
     /// Sends SMB2 CANCEL for an outstanding request ([MS-SMB2] 3.2.4.24): with the `AsyncId` of its interim
     /// response when there was one, else with its `MessageId`. CANCEL consumes no credit and gets no response.
-    pub(crate) async fn cancel(&self, message_id: u64, session_id: u64, encrypt: bool) -> Result<()> {
-        let mut writer = self.inner.writer.lock().await;
+    /// Queues the CANCEL of a request ([MS-SMB2] 3.2.4.24). It is written before any request sent after this
+    /// call, so a request that is cancelled cannot be answered with what a later request did.
+    fn queue_cancel(&self, cancel: QueuedCancel) {
+        self.inner.lock_state().cancels.push(cancel);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let connection = self.clone();
+        runtime.spawn(async move {
+            let mut writer = connection.inner.writer.lock().await;
+            if let Err(error) = connection.write_cancels(&mut **writer).await {
+                tracing::debug!(%error, "cancel failed");
+            }
+        });
+    }
+
+    /// Writes the queued CANCELs; the caller holds the writer lock.
+    async fn write_cancels(&self, writer: &mut (dyn AsyncWrite + Send + Unpin)) -> Result<()> {
+        let cancels = std::mem::take(&mut self.inner.lock_state().cancels);
+        for cancel in cancels {
+            let Some(frame) = self.cancel_frame(cancel)? else {
+                continue;
+            };
+            write_frame(writer, &frame).await.map_err(|e| {
+                self.inner.close(format!("write failed: {e}"));
+                Error::Io(e)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The CANCEL of a request, unless it was answered.
+    fn cancel_frame(&self, cancel: QueuedCancel) -> Result<Option<Vec<u8>>> {
+        let QueuedCancel {
+            message_id,
+            session_id,
+            encrypt,
+        } = cancel;
         let (async_id, session) = {
             let state = self.inner.lock_state();
             if state.closed.is_some() {
-                return Ok(());
+                return Ok(None);
             }
             let Some(pending) = state.pending.get(&message_id) else {
                 // Already answered.
-                return Ok(());
+                return Ok(None);
             };
             (pending.async_id, state.sessions.get(&session_id).cloned())
         };
@@ -323,14 +535,10 @@ impl Connection {
             signer.sign(&mut message)?;
         }
         tracing::debug!(message_id, ?async_id, "cancel");
-        let frame = match encryption {
+        Ok(Some(match encryption {
             Some(key) => key.encrypt(session_id, &message)?,
             None => message,
-        };
-        write_frame(&mut **writer, &frame).await.map_err(|e| {
-            self.inner.close(format!("write failed: {e}"));
-            Error::Io(e)
-        })
+        }))
     }
 
     async fn encode_and_write(
@@ -410,15 +618,10 @@ impl Drop for CancelOnDrop {
         if !self.armed {
             return;
         }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let connection = self.connection.clone();
-        let (message_id, session_id, encrypt) = (self.message_id, self.session_id, self.encrypt);
-        runtime.spawn(async move {
-            if let Err(error) = connection.cancel(message_id, session_id, encrypt).await {
-                tracing::debug!(%error, message_id, "cancel failed");
-            }
+        self.connection.queue_cancel(QueuedCancel {
+            message_id: self.message_id,
+            session_id: self.session_id,
+            encrypt: self.encrypt,
         });
     }
 }
@@ -450,8 +653,9 @@ impl Inner {
         self.credits_available.notify_waiters();
     }
 
-    /// Handles one frame from the server. An error closes the connection.
-    fn dispatch(&self, frame: Vec<u8>) -> core::result::Result<(), String> {
+    /// Handles one frame from the server; returns the break notifications it holds. An error closes the
+    /// connection.
+    fn dispatch(&self, frame: Vec<u8>) -> core::result::Result<Vec<OplockBreakResponse>, String> {
         let (plain, encrypted) = match FrameKind::detect(&frame).map_err(|e| e.to_string())? {
             FrameKind::Smb2 => (frame, false),
             FrameKind::Transform => {
@@ -471,13 +675,14 @@ impl Inner {
             FrameKind::Smb1 => return Err(String::from("the server answered with SMB1, which is not supported")),
         };
         let messages = split_compound(&plain).map_err(|e| e.to_string())?;
+        let mut breaks = Vec::new();
         for message in messages {
-            self.dispatch_message(message, encrypted);
+            self.dispatch_message(message, encrypted, &mut breaks);
         }
-        Ok(())
+        Ok(breaks)
     }
 
-    fn dispatch_message(&self, message: &[u8], encrypted: bool) {
+    fn dispatch_message(&self, message: &[u8], encrypted: bool, breaks: &mut Vec<OplockBreakResponse>) {
         let header = match Header::decode(&mut ReadCursor::new(message)) {
             Ok(h) => h,
             Err(e) => {
@@ -486,10 +691,15 @@ impl Inner {
             }
         };
         if header.message_id == UNSOLICITED_MESSAGE_ID {
-            tracing::debug!(
-                command = header.command,
-                "ignoring unsolicited server message (oplock or lease break)"
-            );
+            // Break notifications are not signed ([MS-SMB2] 3.2.5.1.3).
+            match Message::decode_response(message) {
+                Ok(Message {
+                    body: ResponseBody::OplockBreak(notice),
+                    ..
+                }) => breaks.push(notice),
+                Ok(_) => tracing::debug!(command = header.command, "ignoring unsolicited server message"),
+                Err(error) => tracing::warn!(%error, "undecodable break notification"),
+            }
             return;
         }
 

@@ -251,3 +251,105 @@ async fn remote_list_shares() {
     assert!(names.contains(&target.share.to_ascii_lowercase()), "{names:?}");
     assert!(names.contains(&"ipc$".to_owned()), "{names:?}");
 }
+
+#[tokio::test]
+async fn remote_change_notify() {
+    use ironsmb_tokio::pdu::CompletionFilter;
+    use ironsmb_tokio::pdu::fscc::FileAction;
+
+    let Some(target) = target() else { return };
+    let Some(tree) = connect(&target, ClientConfig::default()).await else {
+        return;
+    };
+    let Some(other) = connect(&target, ClientConfig::default()).await else {
+        return;
+    };
+    let dir = unique_dir("notify");
+    tree.create_directory(&dir).await.expect("mkdir");
+    let watcher = tree
+        .watch(&dir, CompletionFilter::FILE_NAME | CompletionFilter::DIR_NAME, false)
+        .await
+        .expect("watch");
+    // Start the watch, then let a cancelled request show that it survives a CANCEL.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), watcher.next())
+            .await
+            .is_err()
+    );
+    other
+        .write_file(&format!(r"{dir}\created.txt"), b"x")
+        .await
+        .expect("write");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let changes = tokio::time::timeout_at(deadline, watcher.next())
+            .await
+            .expect("notification in time")
+            .expect("change notify");
+        if changes.overflow
+            || changes
+                .changes
+                .iter()
+                .any(|c| c.action == FileAction::ADDED && c.file_name.eq_ignore_ascii_case("created.txt"))
+        {
+            break;
+        }
+    }
+    watcher.close().await.expect("close");
+    tree.remove_file(&format!(r"{dir}\created.txt")).await.expect("delete");
+    tree.remove_directory(&dir).await.expect("rmdir");
+}
+
+#[tokio::test]
+async fn remote_leases_and_oplocks() {
+    use ironsmb_tokio::pdu::fscc::OplockLevel;
+    use ironsmb_tokio::pdu::oplock::LeaseState;
+    use ironsmb_tokio::{Break, Caching};
+
+    let Some(target) = target() else { return };
+    let Some(holder) = connect(&target, ClientConfig::default()).await else {
+        return;
+    };
+    let other = connect(&target, ClientConfig::default())
+        .await
+        .expect("second connection");
+    let dir = unique_dir("leases");
+    holder.create_directory(&dir).await.expect("mkdir");
+    let path = format!(r"{dir}\cached.txt");
+    holder.write_file(&path, b"cached").await.expect("write");
+    let options = OpenOptions::new().read(true).write(true);
+
+    for (name, open) in [
+        ("lease", options.clone().lease(LeaseState::RWH)),
+        ("oplock", options.clone().oplock(OplockLevel::BATCH)),
+    ] {
+        let mut breaks = holder.session().client().breaks();
+        let cached = holder.open(&path, &open).await.expect("open");
+        let granted = cached.caching();
+        assert_ne!(granted, Caching::None, "{name}: nothing granted");
+        // Another connection's open breaks write caching; the open completes once the client acknowledges.
+        let started = std::time::Instant::now();
+        let second = other.open(&path, &options).await.expect("second open");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{name}: break not acknowledged"
+        );
+        if granted.lease_state().contains(LeaseState::WRITE) {
+            let notice = tokio::time::timeout(Duration::from_secs(5), breaks.recv())
+                .await
+                .expect("break in time")
+                .expect("break");
+            match notice {
+                Break::Lease { new, .. } => assert!(!new.contains(LeaseState::WRITE), "{name}: {new:?}"),
+                Break::Oplock { new_level, .. } => {
+                    assert!(matches!(new_level, OplockLevel::II | OplockLevel::NONE), "{name}");
+                }
+            }
+            assert!(!cached.caching().lease_state().contains(LeaseState::WRITE), "{name}");
+        }
+        second.close().await.expect("close");
+        cached.close().await.expect("close");
+    }
+    holder.remove_file(&path).await.expect("delete");
+    holder.remove_directory(&dir).await.expect("rmdir");
+}

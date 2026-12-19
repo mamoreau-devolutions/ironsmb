@@ -5,7 +5,8 @@
 use std::process::ExitCode;
 
 use ironsmb::connector::{SspiBackend, SspiPackage};
-use ironsmb::pdu::Dialect;
+use ironsmb::pdu::fscc::FileAction;
+use ironsmb::pdu::{CompletionFilter, Dialect};
 use ironsmb::tokio::{Client, ClientConfig, Credentials, DfsResolver, EncryptionMode, Tree, UncPath};
 use tokio::io::AsyncWriteExt as _;
 
@@ -25,6 +26,7 @@ Commands:
   rm                   delete a file
   rmdir                delete an empty directory
   mv <new-path>        rename within the share (new path relative to the share)
+  watch                print changes in a directory and its subdirectories until interrupted
 
 Options:
   -u, --user <user>         user name (DOMAIN\\user or user@REALM); empty = current user (Windows)
@@ -156,6 +158,31 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     match args.command.as_str() {
         "info" => print_info(&client, &tree),
+        "watch" => {
+            let watcher = tree.watch(&path.path, CompletionFilter::all(), true).await?;
+            eprintln!("watching {}, press Ctrl+C to stop", args.target);
+            loop {
+                let changes = tokio::select! {
+                    changes = watcher.next() => changes?,
+                    _ = tokio::signal::ctrl_c() => break,
+                };
+                if changes.overflow {
+                    println!("(too many changes: list the directory again)");
+                }
+                for change in changes.changes {
+                    let action = match change.action {
+                        FileAction::ADDED => "added",
+                        FileAction::REMOVED => "removed",
+                        FileAction::MODIFIED => "modified",
+                        FileAction::RENAMED_OLD_NAME => "renamed from",
+                        FileAction::RENAMED_NEW_NAME => "renamed to",
+                        _ => "changed",
+                    };
+                    println!("{action:<13} {}", change.file_name);
+                }
+            }
+            watcher.close().await?;
+        }
         "ls" | "dir" => {
             let mut entries = tree.list_directory(&path.path).await?;
             entries.sort_by_key(|e| e.file_name.to_lowercase());
