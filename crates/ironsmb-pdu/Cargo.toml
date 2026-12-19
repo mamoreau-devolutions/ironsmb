@@ -1,0 +1,25 @@
+[package]
+name = "ironsmb-pdu"
+version = "0.1.0"
+readme = "README.md"
+description = "SMB2/SMB3 (MS-SMB2) message encoding and decoding"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+ironsmb-core = { workspace = true } # public
+bitflags = "2" # public
+
+[dev-dependencies]
+expect-test.workspace = true
+
+[lints]
+workspace = true

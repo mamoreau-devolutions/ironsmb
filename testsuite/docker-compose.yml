@@ -1,0 +1,18 @@
+# Samba for the ironsmb remote tests (every dialect from 2.0.2 to 3.1.1, signing and encryption).
+#
+#   docker compose -f testsuite/docker-compose.yml up -d --build --wait
+#   IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=alice \
+#     IRONSMB_TEST_PASSWORD=Wonderland-2026 cargo test -p ironsmb-testsuite remote
+#
+# Port 4445 avoids a clash with the host's own SMB server (445 on Windows).
+services:
+  samba:
+    build: ./samba
+    hostname: samba
+    ports:
+      - "${SAMBA_PORT:-4445}:445"
+    healthcheck:
+      test: ["CMD-SHELL", "smbclient -L localhost -U alice%Wonderland-2026 >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30

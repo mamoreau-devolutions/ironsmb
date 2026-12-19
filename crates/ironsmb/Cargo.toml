@@ -1,0 +1,29 @@
+[package]
+name = "ironsmb"
+version = "0.1.0"
+readme = "README.md"
+description = "A Rust implementation of SMB2 and SMB3 (MS-SMB2): client, and a test server"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["tokio"]
+tokio = ["dep:ironsmb-tokio"]
+
+[dependencies]
+ironsmb-core = { workspace = true } # public
+ironsmb-pdu = { workspace = true } # public
+ironsmb-crypto = { workspace = true } # public
+ironsmb-connector = { workspace = true } # public
+ironsmb-tokio = { workspace = true, optional = true } # public
+
+[lints]
+workspace = true

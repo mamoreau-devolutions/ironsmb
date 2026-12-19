@@ -1,0 +1,20 @@
+[package]
+name = "ironsmb-core"
+version = "0.1.0"
+readme = "README.md"
+description = "IronSMB common traits and types: byte cursors and encode/decode primitives"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

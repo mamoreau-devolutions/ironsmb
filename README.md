@@ -1,0 +1,97 @@
+# ironsmb
+
+A Rust implementation of [MS-SMB2], the SMB 2 and SMB 3 file sharing protocol spoken by Windows, Samba and
+most NAS devices, following the architecture of [IronRDP]: message encoding, cryptography and the connection
+sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
+
+## Features
+
+- **Dialects**: SMB 2.0.2, 2.1, 3.0, 3.0.2 and 3.1.1, with negotiate contexts and preauthentication
+  integrity (3.1.1) and `FSCTL_VALIDATE_NEGOTIATE_INFO` (3.0, 3.0.2)
+- **Signing**: HMAC-SHA256 (2.x), AES-128-CMAC (3.x), AES-128-GMAC (3.1.1); signing is used whenever a session
+  key exists, and required when the client, the server or the session asks for it
+- **Encryption**: AES-128-CCM, AES-128-GCM, AES-256-CCM, AES-256-GCM, per session or per share, with a policy
+  of `disabled`, `auto` (when the server asks) or `required`
+- **Authentication**: NTLM, Kerberos and Negotiate (SPNEGO). The security library is chosen for each session:
+  [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can also log in as the
+  current user)
+- **Client**: concurrent requests on one connection, credit management, multi-credit (large MTU) reads and
+  writes, pipelined transfers, compound responses, interim `STATUS_PENDING` responses; open, read, write,
+  list (with wildcards), stat, rename, delete, truncate, flush, query and set information, FSCTLs
+- **Test server**: a small SMB2/SMB3 server backed by local directories, used for end-to-end tests of every
+  dialect, signing algorithm and cipher
+
+## Crates
+
+| Crate | Description |
+|---|---|
+| [`ironsmb-core`](crates/ironsmb-core) | Cursors and `Encode`/`Decode` traits |
+| [`ironsmb-pdu`](crates/ironsmb-pdu) | SMB2 header, commands, negotiate contexts, transform header, file information classes |
+| [`ironsmb-crypto`](crates/ironsmb-crypto) | Key derivation, signing, encryption and the preauthentication hash |
+| [`ironsmb-connector`](crates/ironsmb-connector) | Sans-I/O NEGOTIATE and SESSION_SETUP state machines, configuration, SSPI |
+| [`ironsmb-tokio`](crates/ironsmb-tokio) | Asynchronous client |
+| [`ironsmb`](crates/ironsmb) | Meta crate re-exporting the above |
+| [`ironsmb-server`](crates/ironsmb-server) | Directory-backed SMB2/SMB3 server for end-to-end testing |
+| [`ironsmb-cli`](crates/ironsmb-cli) | Command-line client |
+| [`ironsmb-testsuite`](crates/ironsmb-testsuite) | End-to-end tests against the test server and real servers |
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
+
+## Example
+
+```rust,no_run
+use ironsmb::tokio::{ClientConfig, Credentials, EncryptionMode, connect_share};
+
+# async fn example() -> ironsmb::tokio::Result<()> {
+let config = ClientConfig {
+    encryption: EncryptionMode::Required,
+    ..ClientConfig::default()
+};
+let share = connect_share(r"\\fs.example.com\data", &Credentials::new(r"EXAMPLE\alice", "..."), config).await?;
+
+for entry in share.list_directory("reports").await? {
+    println!("{} {}", entry.file_name, entry.end_of_file);
+}
+let bytes = share.read_file(r"reports\q3.csv").await?;
+share.write_file(r"reports\copy.csv", &bytes).await?;
+# Ok(())
+# }
+```
+
+Command line:
+
+```sh
+cargo run -p ironsmb-cli -- ls '\\fs.example.com\data\reports' -u 'EXAMPLE\alice' -p '...'
+cargo run -p ironsmb-cli -- info '\\localhost\IPC$' --sspi system   # Windows: as the current user
+```
+
+## Testing
+
+`cargo test --workspace` runs the unit tests and the end-to-end tests, in which the client talks to the
+in-process `ironsmb-server` with every dialect, signing algorithm and cipher.
+
+The same suite runs against a real server when `IRONSMB_TEST_SERVER` is set, for example Samba in Docker:
+
+```sh
+docker compose -f testsuite/docker-compose.yml up -d --build --wait
+IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=alice \
+  IRONSMB_TEST_PASSWORD=Wonderland-2026 cargo test -p ironsmb-testsuite remote
+```
+
+## Known limitations
+
+- Oplocks and leases, durable and persistent handles, multichannel, SMB Direct (RDMA), QUIC transport,
+  compression, DFS referrals and change notifications are not implemented.
+- Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
+  supported yet, so elsewhere sspi-rs with explicit credentials is used.
+- Kerberos talks to the KDC over TCP or UDP; KDC proxy URLs are not supported.
+- The test server is meant for tests: NTLM only, no oplocks, and blocking file I/O.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your
+option.
+
+[MS-SMB2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/
+[IronRDP]: https://github.com/Devolutions/IronRDP
+[sspi-rs]: https://github.com/Devolutions/sspi-rs

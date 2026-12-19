@@ -1,0 +1,23 @@
+[package]
+name = "ironsmb-testsuite"
+version = "0.0.0"
+description = "End-to-end tests for ironsmb, against the ironsmb test server and optionally a real SMB server"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+doctest = false
+test = false
+
+[dev-dependencies]
+ironsmb-tokio = { workspace = true }
+ironsmb-server = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

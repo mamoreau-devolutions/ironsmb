@@ -1,0 +1,32 @@
+[package]
+name = "ironsmb-crypto"
+version = "0.1.0"
+readme = "README.md"
+description = "SMB2/SMB3 cryptography: key derivation, message signing, encryption and preauthentication integrity"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "cryptography"]
+
+[lib]
+doctest = false
+
+[dependencies]
+ironsmb-core = { workspace = true }
+ironsmb-pdu = { workspace = true } # public
+# Hashing comes from picky; picky exposes no MAC or AEAD primitives, so those come from the RustCrypto
+# crates picky itself builds on (same versions, no duplicates in the tree).
+picky = { version = "7.0.0-rc.31", default-features = false }
+aes = "0.9"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+ccm = { version = "0.6", default-features = false, features = ["alloc"] }
+cmac = "0.8"
+hmac = "0.13"
+sha2 = "0.11"
+getrandom = "0.3"
+
+[lints]
+workspace = true

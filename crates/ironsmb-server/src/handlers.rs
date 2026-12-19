@@ -1,0 +1,1112 @@
+//! Command handlers.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::sync::Arc;
+
+use ironsmb_core::{ReadCursor, WriteBuf};
+use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, SigningAlgorithm};
+use ironsmb_pdu::fscc::{
+    AccessMask, CreateAction, CreateDisposition, CreateOptions, DirectoryEntry, FileAllInformation,
+    FileFsAttributeInformation, FileFsFullSizeInformation, FileFsSizeInformation, FileFsVolumeInformation,
+    FileInformationClass, FileRenameInformation, FileTime, FsInformationClass, InfoType, OplockLevel, fsctl,
+};
+use ironsmb_pdu::{
+    Capabilities, CipherId, CloseFlags, CloseResponse, CreateContext, CreateRequest, CreateResponse,
+    CreateResponseFlags, Dialect, FileId, HashAlgorithm, IoctlRequest, IoctlResponse, NegotiateContext,
+    NegotiateRequest, NegotiateResponse, NtStatus, OutputBufferResponse, QueryDirectoryFlags, QueryDirectoryRequest,
+    QueryInfoRequest, ReadRequest, ReadResponse, ResponseBody, SecurityMode, SessionFlags, SessionSetupFlags,
+    SessionSetupRequest, SessionSetupResponse, SetInfoRequest, ShareCapabilities, ShareFlags, ShareType,
+    TreeConnectRequest, TreeConnectResponse, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse, WriteRequest,
+    WriteResponse, find_create_context,
+};
+use tracing::{debug, info};
+
+use crate::auth::{Acceptor, AuthStep};
+use crate::connection::{Connection, Fail, HandlerResult, Negotiated, Open, Reply, Search, Session, TreeConnect};
+use crate::fs::{self as sfs, Attributes, CLUSTER_SIZE, status_from_io};
+
+/// Capacity reported for every share, in allocation units.
+const TOTAL_UNITS: u64 = 1 << 28;
+const AVAILABLE_UNITS: u64 = 1 << 27;
+
+/// `FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES | FILE_UNICODE_ON_DISK`.
+const FILE_SYSTEM_ATTRIBUTES: u32 = 0x0000_0007;
+
+/// Expands generic access rights to file-specific ones.
+fn normalize_access(access: AccessMask) -> AccessMask {
+    let mut out = access & !(AccessMask::GENERIC_READ | AccessMask::GENERIC_WRITE | AccessMask::GENERIC_EXECUTE);
+    if access.intersects(AccessMask::GENERIC_ALL | AccessMask::MAXIMUM_ALLOWED) {
+        out |= AccessMask::FILE_ALL_ACCESS;
+    }
+    if access.contains(AccessMask::GENERIC_READ) {
+        out |= AccessMask::FILE_GENERIC_READ;
+    }
+    if access.contains(AccessMask::GENERIC_WRITE) {
+        out |= AccessMask::FILE_GENERIC_WRITE;
+    }
+    if access.contains(AccessMask::GENERIC_EXECUTE) {
+        out |= AccessMask::FILE_EXECUTE | AccessMask::FILE_READ_ATTRIBUTES | AccessMask::SYNCHRONIZE;
+    }
+    out & !(AccessMask::GENERIC_ALL | AccessMask::MAXIMUM_ALLOWED)
+}
+
+const WRITE_ACCESS: AccessMask = AccessMask::FILE_WRITE_DATA
+    .union(AccessMask::FILE_APPEND_DATA)
+    .union(AccessMask::FILE_WRITE_ATTRIBUTES)
+    .union(AccessMask::FILE_WRITE_EA)
+    .union(AccessMask::DELETE);
+
+fn info_buffer(build: impl FnOnce(&mut WriteBuf) -> Result<(), Fail>) -> Result<Vec<u8>, Fail> {
+    let mut buffer = WriteBuf::new();
+    build(&mut buffer)?;
+    Ok(buffer.into_inner())
+}
+
+fn encode_failed<E>(_: E) -> Fail {
+    Fail::Status(NtStatus::INVALID_PARAMETER)
+}
+
+impl Connection {
+    pub(crate) fn negotiate(&mut self, request: &NegotiateRequest) -> HandlerResult {
+        if self.negotiated.is_some() {
+            return Err(Fail::Disconnect("second NEGOTIATE"));
+        }
+        let config = Arc::clone(&self.config);
+        let dialect = request
+            .dialects
+            .iter()
+            .copied()
+            .filter(|d| d.is_known() && config.dialects.contains(d))
+            .max()
+            .ok_or(NtStatus::NOT_SUPPORTED)?;
+
+        let mut security_mode = SecurityMode::SIGNING_ENABLED;
+        if config.require_signing {
+            security_mode |= SecurityMode::SIGNING_REQUIRED;
+        }
+        let large_mtu = config.large_mtu && dialect >= Dialect::SMB_2_1;
+        let mut capabilities = Capabilities::empty();
+        if large_mtu {
+            capabilities |= Capabilities::LARGE_MTU;
+        }
+
+        let mut cipher = None;
+        let mut signing_id = None;
+        let mut contexts = Vec::new();
+        if dialect == Dialect::SMB_3_1_1 {
+            let mut has_preauth = false;
+            for context in &request.contexts {
+                match context {
+                    NegotiateContext::PreauthIntegrity { hash_algorithms, .. } => {
+                        has_preauth = hash_algorithms.contains(&HashAlgorithm::SHA_512);
+                    }
+                    NegotiateContext::Encryption { ciphers } => {
+                        cipher = config.ciphers.iter().copied().find(|c| ciphers.contains(&c.id()));
+                        contexts.push(NegotiateContext::Encryption {
+                            ciphers: vec![cipher.map_or(CipherId::NONE, Cipher::id)],
+                        });
+                    }
+                    NegotiateContext::Signing { algorithms } => {
+                        let selected = config
+                            .signing_algorithms
+                            .iter()
+                            .copied()
+                            .find(|a| algorithms.contains(&a.id()))
+                            .unwrap_or(SigningAlgorithm::AesCmac);
+                        signing_id = Some(selected.id());
+                        contexts.push(NegotiateContext::Signing {
+                            algorithms: vec![selected.id()],
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if !has_preauth {
+                return Err(NtStatus::INVALID_PARAMETER.into());
+            }
+            let mut salt = vec![0u8; 32];
+            getrandom::fill(&mut salt).map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+            contexts.insert(
+                0,
+                NegotiateContext::PreauthIntegrity {
+                    hash_algorithms: vec![HashAlgorithm::SHA_512],
+                    salt,
+                },
+            );
+        } else if dialect.is_smb3()
+            && request.capabilities.contains(Capabilities::ENCRYPTION)
+            && config.ciphers.contains(&Cipher::Aes128Ccm)
+        {
+            cipher = Some(Cipher::Aes128Ccm);
+            capabilities |= Capabilities::ENCRYPTION;
+        }
+
+        let max_io = if large_mtu { config.max_io_size } else { 65536 };
+        self.negotiated = Some(Negotiated {
+            dialect,
+            cipher,
+            signing: SigningAlgorithm::for_dialect(dialect, signing_id),
+            client_capabilities: request.capabilities,
+            client_guid: request.client_guid,
+            client_security_mode: request.security_mode,
+            client_dialects: request.dialects.clone(),
+            server_capabilities: capabilities,
+            server_security_mode: security_mode,
+            max_io,
+        });
+        debug!(?dialect, ?cipher, "negotiated");
+
+        let now = FileTime::now().0;
+        Ok(Reply::ok(ResponseBody::Negotiate(NegotiateResponse {
+            security_mode,
+            dialect,
+            server_guid: config.server_guid,
+            capabilities,
+            max_transact_size: max_io,
+            max_read_size: max_io,
+            max_write_size: max_io,
+            system_time: now,
+            server_start_time: 0,
+            security_buffer: Vec::new(),
+            contexts,
+        })))
+    }
+
+    pub(crate) fn session_setup(
+        &mut self,
+        raw: &[u8],
+        header: &ironsmb_pdu::Header,
+        request: &SessionSetupRequest,
+    ) -> HandlerResult {
+        let negotiated = self.negotiated()?;
+        let dialect = negotiated.dialect;
+        let cipher = negotiated.cipher;
+        let signing = negotiated.signing;
+        if request.flags.contains(SessionSetupFlags::BINDING) {
+            return Err(NtStatus::REQUEST_NOT_ACCEPTED.into());
+        }
+
+        let session_id = if header.session_id == 0 {
+            let acceptor = Acceptor::new(&self.config).map_err(|e| {
+                debug!(%e, "failed to create the security context");
+                NtStatus::INSUFFICIENT_RESOURCES
+            })?;
+            let id = self.allocate_session_id();
+            self.sessions.insert(
+                id,
+                Session {
+                    acceptor: Some(acceptor),
+                    preauth: self.preauth.clone(),
+                    keys: None,
+                    signing_required: false,
+                    encrypt_data: false,
+                    user: String::new(),
+                    trees: HashMap::new(),
+                    next_tree_id: 1,
+                    opens: HashMap::new(),
+                },
+            );
+            id
+        } else {
+            match self.sessions.get(&header.session_id) {
+                Some(session) if session.acceptor.is_some() => header.session_id,
+                // Reauthentication is not supported.
+                Some(_) => return Err(NtStatus::REQUEST_NOT_ACCEPTED.into()),
+                None => return Err(NtStatus::USER_SESSION_DELETED.into()),
+            }
+        };
+
+        let config = Arc::clone(&self.config);
+        let session = self.session(session_id)?;
+        if dialect == Dialect::SMB_3_1_1 {
+            session.preauth.update(raw);
+        }
+        let Some(acceptor) = session.acceptor.as_mut() else {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        };
+
+        let step = acceptor.step(&request.security_buffer);
+        let mut reply = match step {
+            Ok(AuthStep::Continue(token)) => Reply::with_status(
+                NtStatus::MORE_PROCESSING_REQUIRED,
+                ResponseBody::SessionSetup(SessionSetupResponse {
+                    session_flags: SessionFlags::empty(),
+                    security_buffer: token,
+                }),
+            ),
+            Ok(AuthStep::Done {
+                token,
+                user,
+                session_key,
+            }) => {
+                let known = config.find_user(&user).is_some();
+                let encrypt = config.encrypt_sessions;
+                if !known || (encrypt && cipher.is_none()) {
+                    debug!(user, known, "session rejected");
+                    self.sessions.remove(&session_id);
+                    let status = if known {
+                        NtStatus::ACCESS_DENIED
+                    } else {
+                        NtStatus::LOGON_FAILURE
+                    };
+                    return Err(status.into());
+                }
+                let preauth: Option<&PreauthHash> = (dialect == Dialect::SMB_3_1_1).then_some(&session.preauth);
+                let keys = SessionKeys::derive(dialect, &session_key, preauth, cipher, signing);
+                session.keys = Some(keys);
+                session.acceptor = None;
+                session.signing_required =
+                    config.require_signing || request.security_mode.contains(SecurityMode::SIGNING_REQUIRED);
+                session.encrypt_data = encrypt;
+                info!(user, session_id, ?dialect, "session established");
+                session.user = user;
+                let mut flags = SessionFlags::empty();
+                if encrypt {
+                    flags |= SessionFlags::ENCRYPT_DATA;
+                }
+                let mut reply = Reply::ok(ResponseBody::SessionSetup(SessionSetupResponse {
+                    session_flags: flags,
+                    security_buffer: token,
+                }));
+                reply.force_sign = dialect.is_smb3() || session.signing_required;
+                reply
+            }
+            Err(error) => {
+                debug!(%error, "authentication failed");
+                self.sessions.remove(&session_id);
+                return Err(NtStatus::LOGON_FAILURE.into());
+            }
+        };
+        reply.session_id = Some(session_id);
+        Ok(reply)
+    }
+
+    pub(crate) fn logoff(&mut self, session_id: u64) -> HandlerResult {
+        let session = self.session(session_id)?;
+        let opens: Vec<u64> = session.opens.keys().copied().collect();
+        for id in opens {
+            if let Some(open) = session.opens.remove(&id) {
+                finish_open(open);
+            }
+        }
+        self.logged_off.push(session_id);
+        Ok(Reply::ok(ResponseBody::Logoff))
+    }
+
+    pub(crate) fn tree_connect(&mut self, session_id: u64, request: &TreeConnectRequest) -> HandlerResult {
+        let negotiated = self.negotiated()?;
+        let can_encrypt = negotiated.dialect.is_smb3() && negotiated.cipher.is_some();
+        let name = request
+            .path
+            .trim_end_matches('\\')
+            .rsplit('\\')
+            .next()
+            .unwrap_or_default();
+
+        let (tree, response) = if name.eq_ignore_ascii_case("IPC$") {
+            (
+                TreeConnect {
+                    share: None,
+                    encrypt: false,
+                },
+                TreeConnectResponse {
+                    share_type: ShareType::PIPE,
+                    share_flags: ShareFlags::NO_CACHING,
+                    capabilities: ShareCapabilities::empty(),
+                    maximal_access: AccessMask::FILE_GENERIC_READ | AccessMask::FILE_GENERIC_WRITE,
+                },
+            )
+        } else {
+            let share = self
+                .config
+                .find_share(name)
+                .cloned()
+                .ok_or(NtStatus::BAD_NETWORK_NAME)?;
+            if share.encrypt && !can_encrypt {
+                return Err(NtStatus::ACCESS_DENIED.into());
+            }
+            let mut flags = ShareFlags::MANUAL_CACHING;
+            if share.encrypt {
+                flags |= ShareFlags::ENCRYPT_DATA;
+            }
+            let maximal_access = if share.read_only {
+                AccessMask::FILE_GENERIC_READ | AccessMask::FILE_EXECUTE
+            } else {
+                AccessMask::FILE_ALL_ACCESS
+            };
+            let encrypt = share.encrypt;
+            (
+                TreeConnect {
+                    share: Some(share),
+                    encrypt,
+                },
+                TreeConnectResponse {
+                    share_type: ShareType::DISK,
+                    share_flags: flags,
+                    capabilities: ShareCapabilities::empty(),
+                    maximal_access,
+                },
+            )
+        };
+
+        let session = self.session(session_id)?;
+        let tree_id = session.next_tree_id;
+        session.next_tree_id += 1;
+        session.trees.insert(tree_id, tree);
+        let mut reply = Reply::ok(ResponseBody::TreeConnect(response));
+        reply.tree_id = Some(tree_id);
+        Ok(reply)
+    }
+
+    pub(crate) fn tree_disconnect(&mut self, session_id: u64, tree_id: u32) -> HandlerResult {
+        let session = self.session(session_id)?;
+        session.trees.remove(&tree_id).ok_or(NtStatus::NETWORK_NAME_DELETED)?;
+        let opens: Vec<u64> = session
+            .opens
+            .iter()
+            .filter(|(_, open)| open.tree_id == tree_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in opens {
+            if let Some(open) = session.opens.remove(&id) {
+                finish_open(open);
+            }
+        }
+        Ok(Reply::ok(ResponseBody::TreeDisconnect))
+    }
+
+    pub(crate) fn create(&mut self, session_id: u64, tree_id: u32, request: &CreateRequest) -> HandlerResult {
+        let share = self
+            .tree(session_id, tree_id)?
+            .share
+            .clone()
+            .ok_or(NtStatus::OBJECT_NAME_NOT_FOUND)?;
+        let (path, relative) = sfs::resolve(&share.path, &request.name)?;
+        let mut access = normalize_access(request.desired_access);
+        if share.read_only {
+            access &= !(WRITE_ACCESS | AccessMask::FILE_DELETE_CHILD);
+        }
+        let options = request.create_options;
+        let disposition = request.create_disposition;
+        let wants_dir = options.contains(CreateOptions::DIRECTORY_FILE);
+        let wants_file = options.contains(CreateOptions::NON_DIRECTORY_FILE);
+        if wants_dir && wants_file {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+        let overwrite = matches!(
+            disposition,
+            CreateDisposition::SUPERSEDE | CreateDisposition::OVERWRITE | CreateDisposition::OVERWRITE_IF
+        );
+        let delete_on_close = options.contains(CreateOptions::DELETE_ON_CLOSE);
+        if share.read_only && (delete_on_close || overwrite || disposition == CreateDisposition::CREATE) {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        if delete_on_close
+            && !request
+                .desired_access
+                .intersects(AccessMask::DELETE | AccessMask::GENERIC_ALL | AccessMask::MAXIMUM_ALLOWED)
+        {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+
+        let existing = match fs::metadata(&path) {
+            Ok(metadata) => Some(metadata),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(status_from_io(&e).into()),
+        };
+
+        let action = match existing {
+            Some(metadata) => {
+                if disposition == CreateDisposition::CREATE {
+                    return Err(NtStatus::OBJECT_NAME_COLLISION.into());
+                }
+                if metadata.is_dir() && wants_file {
+                    return Err(NtStatus::FILE_IS_A_DIRECTORY.into());
+                }
+                if !metadata.is_dir() && wants_dir {
+                    return Err(NtStatus::NOT_A_DIRECTORY.into());
+                }
+                if overwrite {
+                    if metadata.is_dir() {
+                        return Err(NtStatus::INVALID_PARAMETER.into());
+                    }
+                    OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(&path)
+                        .map_err(|e| status_from_io(&e))?;
+                    if disposition == CreateDisposition::SUPERSEDE {
+                        CreateAction::SUPERSEDED
+                    } else {
+                        CreateAction::OVERWRITTEN
+                    }
+                } else {
+                    CreateAction::OPENED
+                }
+            }
+            None => {
+                if matches!(disposition, CreateDisposition::OPEN | CreateDisposition::OVERWRITE) {
+                    let parent_exists = path.parent().is_some_and(|p| p.is_dir());
+                    return Err(if parent_exists {
+                        NtStatus::OBJECT_NAME_NOT_FOUND
+                    } else {
+                        NtStatus::OBJECT_PATH_NOT_FOUND
+                    }
+                    .into());
+                }
+                if !path.parent().is_some_and(|p| p.is_dir()) {
+                    return Err(NtStatus::OBJECT_PATH_NOT_FOUND.into());
+                }
+                if wants_dir {
+                    fs::create_dir(&path).map_err(|e| status_from_io(&e))?;
+                } else {
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .map_err(|e| status_from_io(&e))?;
+                }
+                CreateAction::CREATED
+            }
+        };
+
+        let metadata = fs::metadata(&path).map_err(|e| status_from_io(&e))?;
+        let is_dir = metadata.is_dir();
+        if delete_on_close && is_dir {
+            if relative.is_empty() {
+                return Err(NtStatus::ACCESS_DENIED.into());
+            }
+            let mut entries = fs::read_dir(&path).map_err(|e| status_from_io(&e))?;
+            if entries.next().is_some() {
+                return Err(NtStatus::DIRECTORY_NOT_EMPTY.into());
+            }
+        }
+        let file = if is_dir {
+            None
+        } else {
+            let writable = access.intersects(AccessMask::FILE_WRITE_DATA | AccessMask::FILE_APPEND_DATA);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(writable)
+                .open(&path)
+                .map_err(|e| status_from_io(&e))?;
+            Some(file)
+        };
+
+        let attributes = Attributes::from_metadata(&metadata, &relative);
+        let mut contexts = Vec::new();
+        if find_create_context(&request.contexts, CreateContext::QUERY_MAXIMAL_ACCESS).is_some() {
+            let maximal = if share.read_only {
+                AccessMask::FILE_GENERIC_READ | AccessMask::FILE_EXECUTE
+            } else {
+                AccessMask::FILE_ALL_ACCESS
+            };
+            let mut data = Vec::with_capacity(8);
+            data.extend_from_slice(&0u32.to_le_bytes());
+            data.extend_from_slice(&maximal.bits().to_le_bytes());
+            contexts.push(CreateContext::new(CreateContext::QUERY_MAXIMAL_ACCESS, data));
+        }
+
+        let id = self.next_file_id;
+        self.next_file_id += 1;
+        let file_id = FileId {
+            persistent: id,
+            volatile: id,
+        };
+        self.session(session_id)?.opens.insert(
+            id,
+            Open {
+                tree_id,
+                path,
+                relative,
+                file,
+                is_dir,
+                access,
+                delete_on_close,
+                search: None,
+            },
+        );
+
+        let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {
+            oplock_level: OplockLevel::NONE,
+            flags: CreateResponseFlags::empty(),
+            create_action: action,
+            creation_time: attributes.creation_time,
+            last_access_time: attributes.last_access_time,
+            last_write_time: attributes.last_write_time,
+            change_time: attributes.change_time,
+            allocation_size: attributes.allocation_size,
+            end_of_file: attributes.end_of_file,
+            file_attributes: attributes.file_attributes,
+            file_id,
+            contexts,
+        }));
+        reply.file_id = Some(file_id);
+        Ok(reply)
+    }
+
+    pub(crate) fn close(&mut self, session_id: u64, tree_id: u32, file_id: FileId, flags: CloseFlags) -> HandlerResult {
+        self.open(session_id, tree_id, file_id)?;
+        let open = self
+            .session(session_id)?
+            .opens
+            .remove(&file_id.volatile)
+            .ok_or(NtStatus::FILE_CLOSED)?;
+        let mut response = CloseResponse::default();
+        if flags.contains(CloseFlags::POSTQUERY_ATTRIB)
+            && let Ok(metadata) = fs::metadata(&open.path)
+        {
+            {
+                let attributes = Attributes::from_metadata(&metadata, &open.relative);
+                response = CloseResponse {
+                    flags: CloseFlags::POSTQUERY_ATTRIB,
+                    creation_time: attributes.creation_time,
+                    last_access_time: attributes.last_access_time,
+                    last_write_time: attributes.last_write_time,
+                    change_time: attributes.change_time,
+                    allocation_size: attributes.allocation_size,
+                    end_of_file: attributes.end_of_file,
+                    file_attributes: attributes.file_attributes,
+                };
+            }
+        }
+        finish_open(open);
+        Ok(Reply::ok(ResponseBody::Close(response)))
+    }
+
+    pub(crate) fn flush(&mut self, session_id: u64, tree_id: u32, file_id: FileId) -> HandlerResult {
+        let open = self.open(session_id, tree_id, file_id)?;
+        if let Some(file) = open.file.as_mut() {
+            file.flush().map_err(|e| status_from_io(&e))?;
+        }
+        Ok(Reply::ok(ResponseBody::Flush))
+    }
+
+    pub(crate) fn read(&mut self, session_id: u64, tree_id: u32, request: &ReadRequest) -> HandlerResult {
+        let max_io = self.negotiated()?.max_io;
+        if request.length > max_io {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+        let open = self.open(session_id, tree_id, request.file_id)?;
+        if !open
+            .access
+            .intersects(AccessMask::FILE_READ_DATA | AccessMask::FILE_EXECUTE)
+        {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        let file = open.file.as_mut().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
+        file.seek(SeekFrom::Start(request.offset))
+            .map_err(|e| status_from_io(&e))?;
+        let mut data = vec![0u8; request.length as usize];
+        let mut filled = 0;
+        while filled < data.len() {
+            match file.read(&mut data[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(status_from_io(&e).into()),
+            }
+        }
+        data.truncate(filled);
+        if (filled == 0 && request.length > 0) || filled < request.minimum_count as usize {
+            return Err(NtStatus::END_OF_FILE.into());
+        }
+        Ok(Reply::ok(ResponseBody::Read(ReadResponse {
+            data_remaining: 0,
+            data,
+        })))
+    }
+
+    pub(crate) fn write(&mut self, session_id: u64, tree_id: u32, request: &WriteRequest) -> HandlerResult {
+        let max_io = self.negotiated()?.max_io;
+        if request.data.len() > max_io as usize {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+        let open = self.open(session_id, tree_id, request.file_id)?;
+        if !open
+            .access
+            .intersects(AccessMask::FILE_WRITE_DATA | AccessMask::FILE_APPEND_DATA)
+        {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        let file = open.file.as_mut().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
+        let position = if request.offset == u64::MAX {
+            SeekFrom::End(0)
+        } else {
+            SeekFrom::Start(request.offset)
+        };
+        file.seek(position).map_err(|e| status_from_io(&e))?;
+        file.write_all(&request.data).map_err(|e| status_from_io(&e))?;
+        Ok(Reply::ok(ResponseBody::Write(WriteResponse {
+            count: u32::try_from(request.data.len()).unwrap_or(u32::MAX),
+            remaining: 0,
+        })))
+    }
+
+    pub(crate) fn ioctl(&mut self, session_id: u64, tree_id: u32, request: &IoctlRequest) -> HandlerResult {
+        match request.ctl_code {
+            fsctl::VALIDATE_NEGOTIATE_INFO => {
+                let negotiated = self.negotiated()?;
+                if negotiated.dialect == Dialect::SMB_3_1_1 {
+                    return Err(Fail::Disconnect("VALIDATE_NEGOTIATE_INFO on 3.1.1"));
+                }
+                let info = ValidateNegotiateInfoRequest::decode(&request.input)
+                    .map_err(|_| Fail::Disconnect("malformed VALIDATE_NEGOTIATE_INFO"))?;
+                let matches = info.capabilities == negotiated.client_capabilities
+                    && info.guid == negotiated.client_guid
+                    && info.security_mode == negotiated.client_security_mode
+                    && info.dialects == negotiated.client_dialects;
+                if !matches {
+                    return Err(Fail::Disconnect("VALIDATE_NEGOTIATE_INFO mismatch"));
+                }
+                let output = ValidateNegotiateInfoResponse {
+                    capabilities: negotiated.server_capabilities,
+                    guid: self.config.server_guid,
+                    security_mode: negotiated.server_security_mode,
+                    dialect: negotiated.dialect,
+                }
+                .encode();
+                Ok(Reply::ok(ResponseBody::Ioctl(IoctlResponse {
+                    ctl_code: request.ctl_code,
+                    file_id: request.file_id,
+                    input: Vec::new(),
+                    output,
+                })))
+            }
+            _ => {
+                if request.file_id != FileId::RELATED {
+                    self.open(session_id, tree_id, request.file_id)?;
+                }
+                Err(NtStatus::NOT_SUPPORTED.into())
+            }
+        }
+    }
+
+    pub(crate) fn query_directory(
+        &mut self,
+        session_id: u64,
+        tree_id: u32,
+        request: &QueryDirectoryRequest,
+    ) -> HandlerResult {
+        let max_io = self.negotiated()?.max_io;
+        let class = request.file_information_class;
+        if !DirectoryEntry::supports(class) {
+            return Err(NtStatus::INVALID_INFO_CLASS.into());
+        }
+        let open = self.open(session_id, tree_id, request.file_id)?;
+        if !open.is_dir {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+        if !open.access.contains(AccessMask::FILE_LIST_DIRECTORY) {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+
+        let pattern = if request.pattern.is_empty() {
+            "*".to_owned()
+        } else {
+            request.pattern.clone()
+        };
+        let restart = request
+            .flags
+            .intersects(QueryDirectoryFlags::RESTART_SCANS | QueryDirectoryFlags::REOPEN)
+            || open
+                .search
+                .as_ref()
+                .is_none_or(|s| s.pattern != pattern && !request.pattern.is_empty());
+        let first = restart;
+        if restart {
+            let entries = list_directory(open, &pattern)?;
+            open.search = Some(Search {
+                pattern,
+                entries,
+                position: 0,
+            });
+        }
+        let Some(search) = open.search.as_mut() else {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        };
+
+        let remaining = &search.entries[search.position..];
+        if remaining.is_empty() {
+            let status = if first {
+                NtStatus::NO_SUCH_FILE
+            } else {
+                NtStatus::NO_MORE_FILES
+            };
+            return Err(status.into());
+        }
+        let remaining = if request.flags.contains(QueryDirectoryFlags::RETURN_SINGLE_ENTRY) {
+            &remaining[..1]
+        } else {
+            remaining
+        };
+        let max_len = request.output_buffer_length.min(max_io) as usize;
+        let (buffer, count) = DirectoryEntry::encode_list(class, remaining, max_len).map_err(encode_failed)?;
+        if count == 0 {
+            return Err(NtStatus::INFO_LENGTH_MISMATCH.into());
+        }
+        search.position += count;
+        Ok(Reply::ok(ResponseBody::QueryDirectory(OutputBufferResponse { buffer })))
+    }
+
+    pub(crate) fn query_info(&mut self, session_id: u64, tree_id: u32, request: &QueryInfoRequest) -> HandlerResult {
+        let max_io = self.negotiated()?.max_io;
+        let share_name = self
+            .tree(session_id, tree_id)?
+            .share
+            .as_ref()
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let open = self.open(session_id, tree_id, request.file_id)?;
+        let metadata = fs::metadata(&open.path).map_err(|e| status_from_io(&e))?;
+        let attributes = Attributes::from_metadata(&metadata, &open.relative);
+
+        // Variable-size classes are truncated with STATUS_BUFFER_OVERFLOW; fixed-size ones fail.
+        let (buffer, variable) = match request.info_type {
+            InfoType::FILE => {
+                let class = FileInformationClass(request.file_info_class);
+                let buffer = match class {
+                    FileInformationClass::BASIC => info_buffer(|b| {
+                        attributes.basic().encode(b);
+                        Ok(())
+                    })?,
+                    FileInformationClass::STANDARD => info_buffer(|b| {
+                        attributes.standard(open.delete_on_close).encode(b);
+                        Ok(())
+                    })?,
+                    FileInformationClass::INTERNAL => attributes.file_id.to_le_bytes().to_vec(),
+                    FileInformationClass::EA | FileInformationClass::MODE | FileInformationClass::ALIGNMENT => {
+                        0u32.to_le_bytes().to_vec()
+                    }
+                    FileInformationClass::ACCESS => open.access.bits().to_le_bytes().to_vec(),
+                    FileInformationClass::POSITION => 0u64.to_le_bytes().to_vec(),
+                    FileInformationClass::NETWORK_OPEN => info_buffer(|b| {
+                        attributes.network_open().encode(b);
+                        Ok(())
+                    })?,
+                    FileInformationClass::ATTRIBUTE_TAG => {
+                        let mut out = attributes.file_attributes.bits().to_le_bytes().to_vec();
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        out
+                    }
+                    FileInformationClass::NAME => {
+                        let name = ironsmb_core::utf16le(&format!("\\{}", open.relative));
+                        let mut out = u32::try_from(name.len()).unwrap_or(0).to_le_bytes().to_vec();
+                        out.extend_from_slice(&name);
+                        return finish_query(out, true, request.output_buffer_length.min(max_io), 4);
+                    }
+                    FileInformationClass::ALL => {
+                        let all = FileAllInformation {
+                            basic: attributes.basic(),
+                            standard: attributes.standard(open.delete_on_close),
+                            index_number: attributes.file_id,
+                            ea_size: 0,
+                            access_flags: open.access,
+                            current_byte_offset: 0,
+                            mode: 0,
+                            alignment_requirement: 0,
+                            name: format!("\\{}", open.relative),
+                        };
+                        let buffer = info_buffer(|b| all.encode(b).map_err(encode_failed))?;
+                        return finish_query(buffer, true, request.output_buffer_length.min(max_io), 100);
+                    }
+                    _ => return Err(NtStatus::INVALID_INFO_CLASS.into()),
+                };
+                (buffer, false)
+            }
+            InfoType::FILESYSTEM => {
+                let class = FsInformationClass(request.file_info_class);
+                match class {
+                    FsInformationClass::VOLUME => {
+                        let info = FileFsVolumeInformation {
+                            volume_creation_time: FileTime::ZERO,
+                            volume_serial_number: 0x1BAD_5EED,
+                            supports_objects: false,
+                            volume_label: share_name,
+                        };
+                        (info_buffer(|b| info.encode(b).map_err(encode_failed))?, true)
+                    }
+                    FsInformationClass::SIZE => {
+                        let info = FileFsSizeInformation {
+                            total_allocation_units: TOTAL_UNITS,
+                            available_allocation_units: AVAILABLE_UNITS,
+                            sectors_per_allocation_unit: (CLUSTER_SIZE / 512) as u32,
+                            bytes_per_sector: 512,
+                        };
+                        (
+                            info_buffer(|b| {
+                                info.encode(b);
+                                Ok(())
+                            })?,
+                            false,
+                        )
+                    }
+                    FsInformationClass::FULL_SIZE => {
+                        let info = FileFsFullSizeInformation {
+                            total_allocation_units: TOTAL_UNITS,
+                            caller_available_allocation_units: AVAILABLE_UNITS,
+                            actual_available_allocation_units: AVAILABLE_UNITS,
+                            sectors_per_allocation_unit: (CLUSTER_SIZE / 512) as u32,
+                            bytes_per_sector: 512,
+                        };
+                        (
+                            info_buffer(|b| {
+                                info.encode(b);
+                                Ok(())
+                            })?,
+                            false,
+                        )
+                    }
+                    FsInformationClass::ATTRIBUTE => {
+                        let info = FileFsAttributeInformation {
+                            file_system_attributes: FILE_SYSTEM_ATTRIBUTES,
+                            maximum_component_name_length: 255,
+                            file_system_name: "NTFS".to_owned(),
+                        };
+                        (info_buffer(|b| info.encode(b).map_err(encode_failed))?, true)
+                    }
+                    FsInformationClass::DEVICE => {
+                        // FILE_DEVICE_DISK, no characteristics.
+                        let mut out = 7u32.to_le_bytes().to_vec();
+                        out.extend_from_slice(&0u32.to_le_bytes());
+                        (out, false)
+                    }
+                    _ => return Err(NtStatus::INVALID_INFO_CLASS.into()),
+                }
+            }
+            _ => return Err(NtStatus::NOT_SUPPORTED.into()),
+        };
+        let minimum = if variable { 0 } else { buffer.len() };
+        finish_query(buffer, variable, request.output_buffer_length.min(max_io), minimum)
+    }
+
+    pub(crate) fn set_info(&mut self, session_id: u64, tree_id: u32, request: &SetInfoRequest) -> HandlerResult {
+        let share = self
+            .tree(session_id, tree_id)?
+            .share
+            .clone()
+            .ok_or(NtStatus::INVALID_HANDLE)?;
+        if share.read_only {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        if request.info_type != InfoType::FILE {
+            return Err(NtStatus::NOT_SUPPORTED.into());
+        }
+        let class = FileInformationClass(request.file_info_class);
+        let mut cursor = ReadCursor::new(&request.buffer);
+        {
+            let open = self.open(session_id, tree_id, request.file_id)?;
+            match class {
+                FileInformationClass::BASIC => {
+                    if !open.access.contains(AccessMask::FILE_WRITE_ATTRIBUTES) {
+                        return Err(NtStatus::ACCESS_DENIED.into());
+                    }
+                    let info = ironsmb_pdu::fscc::FileBasicInformation::decode(&mut cursor)
+                        .map_err(|_| NtStatus::INFO_LENGTH_MISMATCH)?;
+                    set_times(open, info.last_access_time, info.last_write_time)?;
+                    return Ok(Reply::ok(ResponseBody::SetInfo));
+                }
+                FileInformationClass::END_OF_FILE | FileInformationClass::ALLOCATION => {
+                    let size = cursor.read_u64().map_err(|_| NtStatus::INFO_LENGTH_MISMATCH)?;
+                    if !open.access.contains(AccessMask::FILE_WRITE_DATA) {
+                        return Err(NtStatus::ACCESS_DENIED.into());
+                    }
+                    let file = open.file.as_mut().ok_or(NtStatus::INVALID_PARAMETER)?;
+                    if class == FileInformationClass::END_OF_FILE {
+                        file.set_len(size).map_err(|e| status_from_io(&e))?;
+                    }
+                    return Ok(Reply::ok(ResponseBody::SetInfo));
+                }
+                FileInformationClass::DISPOSITION | FileInformationClass::DISPOSITION_EX => {
+                    let delete = if class == FileInformationClass::DISPOSITION {
+                        cursor.read_u8().map_err(|_| NtStatus::INFO_LENGTH_MISMATCH)? != 0
+                    } else {
+                        cursor.read_u32().map_err(|_| NtStatus::INFO_LENGTH_MISMATCH)? & 1 != 0
+                    };
+                    if !open.access.contains(AccessMask::DELETE) {
+                        return Err(NtStatus::ACCESS_DENIED.into());
+                    }
+                    if delete && open.is_dir {
+                        if open.relative.is_empty() {
+                            return Err(NtStatus::ACCESS_DENIED.into());
+                        }
+                        let mut entries = fs::read_dir(&open.path).map_err(|e| status_from_io(&e))?;
+                        if entries.next().is_some() {
+                            return Err(NtStatus::DIRECTORY_NOT_EMPTY.into());
+                        }
+                    }
+                    open.delete_on_close = delete;
+                    return Ok(Reply::ok(ResponseBody::SetInfo));
+                }
+                FileInformationClass::POSITION | FileInformationClass::MODE => {
+                    return Ok(Reply::ok(ResponseBody::SetInfo));
+                }
+                FileInformationClass::RENAME => {}
+                _ => return Err(NtStatus::INVALID_INFO_CLASS.into()),
+            }
+            if !open.access.contains(AccessMask::DELETE) {
+                return Err(NtStatus::ACCESS_DENIED.into());
+            }
+        }
+
+        // Rename.
+        let info = FileRenameInformation::decode(&mut cursor).map_err(|_| NtStatus::INFO_LENGTH_MISMATCH)?;
+        if info.root_directory != 0 {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+        let (target, target_relative) = sfs::resolve(&share.path, &info.file_name)?;
+        if target_relative.is_empty() {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        let (source, source_relative) = {
+            let open = self.open(session_id, tree_id, request.file_id)?;
+            (open.path.clone(), open.relative.clone())
+        };
+        if source_relative.is_empty() {
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        let same_file = source_relative.eq_ignore_ascii_case(&target_relative);
+        if !same_file && let Ok(existing) = fs::metadata(&target) {
+            {
+                if !info.replace_if_exists {
+                    return Err(NtStatus::OBJECT_NAME_COLLISION.into());
+                }
+                if existing.is_dir() {
+                    return Err(NtStatus::ACCESS_DENIED.into());
+                }
+            }
+        }
+        if !target.parent().is_some_and(|p| p.is_dir()) {
+            return Err(NtStatus::OBJECT_PATH_NOT_FOUND.into());
+        }
+        fs::rename(&source, &target).map_err(|e| status_from_io(&e))?;
+
+        // Opens under the old path follow the rename.
+        let session = self.session(session_id)?;
+        let opens_on_path: Vec<u64> = session
+            .opens
+            .iter()
+            .filter(|(_, o)| o.tree_id == tree_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in opens_on_path {
+            let Some(open) = session.opens.get_mut(&id) else {
+                continue;
+            };
+            if open.relative.eq_ignore_ascii_case(&source_relative) {
+                open.path = target.clone();
+                open.relative = target_relative.clone();
+            } else if let Some(rest) = open
+                .relative
+                .strip_prefix(&source_relative)
+                .filter(|rest| rest.starts_with('\\'))
+            {
+                open.relative = format!("{target_relative}{rest}");
+                let (path, _) = sfs::resolve(&share.path, &open.relative)?;
+                open.path = path;
+            }
+        }
+        Ok(Reply::ok(ResponseBody::SetInfo))
+    }
+}
+
+fn finish_query(mut buffer: Vec<u8>, variable: bool, max: u32, minimum: usize) -> HandlerResult {
+    let max = max as usize;
+    if buffer.len() <= max {
+        return Ok(Reply::ok(ResponseBody::QueryInfo(OutputBufferResponse { buffer })));
+    }
+    if !variable || max < minimum {
+        return Err(NtStatus::INFO_LENGTH_MISMATCH.into());
+    }
+    buffer.truncate(max);
+    Ok(Reply::with_status(
+        NtStatus::BUFFER_OVERFLOW,
+        ResponseBody::QueryInfo(OutputBufferResponse { buffer }),
+    ))
+}
+
+fn list_directory(open: &Open, pattern: &str) -> Result<Vec<DirectoryEntry>, Fail> {
+    let metadata = fs::metadata(&open.path).map_err(|e| status_from_io(&e))?;
+    let own = Attributes::from_metadata(&metadata, &open.relative);
+    let mut entries = Vec::new();
+    for dot in [".", ".."] {
+        if sfs::matches_pattern(pattern, dot) {
+            entries.push(own.directory_entry(dot.to_owned()));
+        }
+    }
+    let mut children = Vec::new();
+    for entry in fs::read_dir(&open.path).map_err(|e| status_from_io(&e))? {
+        let entry = entry.map_err(|e| status_from_io(&e))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !sfs::matches_pattern(pattern, &name) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else { continue };
+        let relative = if open.relative.is_empty() {
+            name.clone()
+        } else {
+            format!("{}\\{name}", open.relative)
+        };
+        children.push(Attributes::from_metadata(&metadata, &relative).directory_entry(name));
+    }
+    children.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    entries.extend(children);
+    Ok(entries)
+}
+
+fn set_times(open: &Open, accessed: FileTime, modified: FileTime) -> Result<(), Fail> {
+    // Zero means "do not change"; -1 (all bits set) means "stop updating", which is not emulated.
+    let mut times = fs::FileTimes::new();
+    let mut any = false;
+    if let Some(time) = Some(accessed)
+        .filter(|t| t.0 != 0 && t.0 != u64::MAX)
+        .and_then(FileTime::to_system_time)
+    {
+        times = times.set_accessed(time);
+        any = true;
+    }
+    if let Some(time) = Some(modified)
+        .filter(|t| t.0 != 0 && t.0 != u64::MAX)
+        .and_then(FileTime::to_system_time)
+    {
+        times = times.set_modified(time);
+        any = true;
+    }
+    if !any {
+        return Ok(());
+    }
+    if open.is_dir {
+        // Directory times are left alone.
+        return Ok(());
+    }
+    // The open's own handle may lack the right to change attributes.
+    let file = OpenOptions::new()
+        .write(true)
+        .open(&open.path)
+        .map_err(|e| status_from_io(&e))?;
+    file.set_times(times).map_err(|e| status_from_io(&e).into())
+}
+
+/// Releases an open, deleting the file when it was marked for deletion.
+fn finish_open(open: Open) {
+    let Open {
+        path,
+        file,
+        is_dir,
+        delete_on_close,
+        ..
+    } = open;
+    drop(file);
+    if delete_on_close {
+        let result = if is_dir {
+            fs::remove_dir(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(error) = result {
+            debug!(%error, path = %path.display(), "delete on close failed");
+        }
+    }
+}

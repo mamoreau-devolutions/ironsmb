@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  checks:
+    name: Checks [${{ matrix.os }}]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Format
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Unit tests, and the end-to-end tests against the in-process ironsmb-server.
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  samba:
+    name: Integration [Samba]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Start Samba
+        run: docker compose -f testsuite/docker-compose.yml up -d --build --wait
+
+      - name: Remote tests
+        env:
+          IRONSMB_TEST_SERVER: localhost:4445
+          IRONSMB_TEST_SHARE: data
+          IRONSMB_TEST_USER: alice
+          IRONSMB_TEST_PASSWORD: Wonderland-2026
+        run: cargo test -p ironsmb-testsuite --locked remote -- --nocapture
+
+      - name: Server log
+        if: failure()
+        run: docker compose -f testsuite/docker-compose.yml logs

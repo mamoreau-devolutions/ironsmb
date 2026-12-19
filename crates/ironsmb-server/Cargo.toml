@@ -1,0 +1,28 @@
+[package]
+name = "ironsmb-server"
+version = "0.1.0"
+readme = "README.md"
+description = "Minimal SMB2/SMB3 file server backed by local directories, for end-to-end testing of SMB clients"
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+ironsmb-core = { workspace = true }
+ironsmb-pdu = { workspace = true } # public
+ironsmb-crypto = { workspace = true } # public
+sspi = { version = "0.24", default-features = false }
+secrecy = "0.10"
+getrandom = "0.3"
+tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "macros"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true
