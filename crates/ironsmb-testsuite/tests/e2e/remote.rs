@@ -15,7 +15,7 @@ use ironsmb_server::Dialect;
 use ironsmb_tokio::pdu::NtStatus;
 use ironsmb_tokio::{Client, ClientConfig, DfsResolver, EncryptionMode, OpenOptions, Tree};
 
-use crate::common::{credentials_for, init_tracing, pattern};
+use crate::common::{credentials_for, init_tracing, pattern, severable_client};
 
 struct Target {
     address: String,
@@ -352,4 +352,61 @@ async fn remote_leases_and_oplocks() {
     }
     holder.remove_file(&path).await.expect("delete");
     holder.remove_directory(&dir).await.expect("rmdir");
+}
+
+#[tokio::test]
+async fn remote_durable_handles() {
+    use ironsmb_tokio::pdu::fscc::OplockLevel;
+    use ironsmb_tokio::pdu::oplock::LeaseState;
+
+    let Some(target) = target() else { return };
+    let Some(setup) = connect(&target, ClientConfig::default()).await else {
+        return;
+    };
+    let dir = unique_dir("durable");
+    setup.create_directory(&dir).await.expect("mkdir");
+    let options = OpenOptions::new().read(true).write(true).create(true).durable(true);
+    let credentials = credentials_for(&target.user, &target.password);
+
+    for (name, dialect, open) in [
+        ("lease_v2", Dialect::SMB_3_1_1, options.clone().lease(LeaseState::RWH)),
+        (
+            "batch_v2",
+            Dialect::SMB_3_1_1,
+            options.clone().oplock(OplockLevel::BATCH),
+        ),
+        ("lease_v1", Dialect::SMB_2_1, options.clone().lease(LeaseState::RWH)),
+    ] {
+        let config = ClientConfig::default().with_dialect_range(dialect, dialect);
+        if connect(&target, config.clone()).await.is_none() {
+            continue;
+        }
+        let path = format!(r"{dir}\{name}.txt");
+        let (client, relay) = severable_client(target.address.as_str(), &target.host, config.clone()).await;
+        let session = client.authenticate(&credentials).await.expect("authenticate");
+        let tree = session.tree_connect(&target.share).await.expect("tree connect");
+        let file = tree.open(&path, &open).await.expect("open");
+        let handle = file.durable_handle().unwrap_or_else(|| panic!("{name}: not durable"));
+        assert_eq!(handle.is_v2(), dialect.is_smb3(), "{name}");
+        file.write_all_at(0, b"before ").await.expect("write");
+        relay.sever();
+
+        // The server keeps the open for this client's next connection.
+        let tree = connect(&target, config).await.expect("reconnect");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let file = loop {
+            match tree.reconnect(&handle).await {
+                Ok(file) => break file,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => panic!("{name}: reconnect: {error}"),
+            }
+        };
+        file.write_all_at(7, b"after").await.expect("write after reconnection");
+        assert_eq!(file.read_to_end().await.expect("read"), b"before after", "{name}");
+        file.close().await.expect("close");
+        setup.remove_file(&path).await.expect("remove");
+    }
+    setup.remove_directory(&dir).await.expect("rmdir");
 }

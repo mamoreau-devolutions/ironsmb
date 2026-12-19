@@ -32,6 +32,7 @@ Wire formats of [MS-SMB2] section 2 and [MS-FSCC]:
 - `rpc`: connection-oriented DCE/RPC PDUs (bind, request, response, fault) and the NDR of srvsvc
   `NetrShareEnum`
 - `oplock`: lease create contexts and OPLOCK_BREAK notifications, acknowledgments and responses
+- `durable`: durable handle request, response and reconnect create contexts (versions 1 and 2)
 
 ## ironsmb-crypto
 
@@ -81,6 +82,8 @@ credentials). Kerberos steps may block on the KDC, so the driver runs them on a 
   notifications (`MessageId` 0xFFFFFFFFFFFFFFFF) to them by `FileId` or lease key, updates their state and
   sends the acknowledgment from a spawned task; a break that arrives before its CREATE response reached the
   caller is kept for a moment.
+- Durable handles: a durable `File` keeps what its CREATE asked for (path, options, `FileId`, `CreateGuid`);
+  `Tree::reconnect` sends it back with a reconnect context and the lease key.
 - Cancel ordering: the CANCEL of a dropped request is queued and written before the next request, so a
   cancelled CHANGE_NOTIFY cannot be completed by what a later request changes.
 
@@ -90,7 +93,8 @@ A test server: a Tokio listener, one task per connection processing its requests
 table shared by the connections. A blocked LOCK stays pending in its connection, which tries it again each
 time a lock is released. Two more shared tables work the same way: change notifications (a broadcast of the
 changes made through the server, buffered by each watching handle) and oplocks and leases (a CREATE that has
-to wait for breaks stays pending; break notifications reach the holder's connection through a channel). It negotiates
+to wait for breaks stays pending; break notifications reach the holder's connection through a channel). Durable opens of a connection that ends move to a fourth table until they are
+reclaimed, broken or expired. It negotiates
 every dialect (with configurable signing algorithms and ciphers), authenticates users with the sspi-rs
 Negotiate acceptor (NTLM), signs and encrypts per session or per share, and serves directories with
 `std::fs`, confining paths to the share. It exists so the client can be tested end to end in CI without a

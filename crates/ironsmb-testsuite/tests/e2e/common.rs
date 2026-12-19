@@ -8,6 +8,8 @@ use ironsmb_server::{Server, ServerConfig, ServerHandle, Share, User};
 use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
 use ironsmb_tokio::{Client, ClientConfig, Credentials, Session, Tree};
 use tempfile::TempDir;
+use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::task::JoinHandle;
 
 pub(crate) const USER: &str = "alice";
 pub(crate) const PASSWORD: &str = "Wonderland-2026";
@@ -69,6 +71,11 @@ impl Fixture {
             .expect("connect")
     }
 
+    /// A client whose connection the test can cut, as a network failure would.
+    pub(crate) async fn severable_client(&self, config: ClientConfig) -> (Client, Severable) {
+        severable_client(self.addr(), "localhost", config).await
+    }
+
     pub(crate) async fn session(&self, config: ClientConfig) -> Session {
         self.client(config)
             .await
@@ -111,4 +118,33 @@ pub(crate) fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[1] ^ seed)
         .collect()
+}
+
+/// Connects a client through a relay that [`Severable::sever`] cuts.
+pub(crate) async fn severable_client(
+    addr: impl ToSocketAddrs,
+    server_name: &str,
+    config: ClientConfig,
+) -> (Client, Severable) {
+    let mut server = TcpStream::connect(addr).await.expect("connect");
+    let (client_end, mut relay_end) = tokio::io::duplex(1 << 20);
+    let relay = tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut relay_end, &mut server).await;
+    });
+    let client = Client::connect_stream(client_end, server_name, config)
+        .await
+        .expect("connect");
+    (client, Severable { relay })
+}
+
+/// The relay of a [`severable_client`].
+pub(crate) struct Severable {
+    relay: JoinHandle<()>,
+}
+
+impl Severable {
+    /// Drops both ends of the connection without a word to the server.
+    pub(crate) fn sever(self) {
+        self.relay.abort();
+    }
 }

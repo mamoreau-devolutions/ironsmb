@@ -18,7 +18,7 @@ use ironsmb_pdu::{
 use tokio::task::JoinSet;
 
 use crate::oplock::{Caching, OpenRecord};
-use crate::tree::Tree;
+use crate::tree::{DurableHandle, Tree};
 use crate::{Error, Result};
 
 /// Concurrent requests used by [`File::read_to_end`] and [`File::write_all_at`].
@@ -180,6 +180,7 @@ pub struct File {
     handle: Handle,
     metadata: Metadata,
     closed: Arc<AtomicBool>,
+    durable: Option<DurableHandle>,
 }
 
 impl File {
@@ -192,11 +193,23 @@ impl File {
                 record: None,
             },
             closed: Arc::new(AtomicBool::new(false)),
+            durable: None,
         }
     }
 
     pub fn file_id(&self) -> FileId {
         self.handle.file_id
+    }
+
+    pub(crate) fn set_durable(&mut self, durable: DurableHandle) {
+        self.durable = Some(durable);
+    }
+
+    /// What [`Tree::reconnect`](crate::Tree::reconnect) needs to reopen the file after its connection broke,
+    /// when the server made the handle durable.
+    pub fn durable_handle(&self) -> Option<DurableHandle> {
+        let durable = self.durable.clone()?;
+        Some(durable.with_caching(self.caching()))
     }
 
     pub(crate) fn set_record(&mut self, record: Arc<OpenRecord>) {

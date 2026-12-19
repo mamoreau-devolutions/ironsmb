@@ -23,7 +23,11 @@ implements the commands a file client needs.
   holders' write caching and waits for their acknowledgment (`ServerConfig::oplock_break_timeout`), and a
   write breaks the other opens' read caching. The rules are a simplified version of [MS-FSA]'s: share modes
   do not break handle caching, and directories get no leases.
-- No durable handles or security descriptors.
+- Durable handles (versions 1 and 2) for opens holding a batch oplock or a lease with handle caching: when
+  the connection breaks they wait `ServerConfig::durable_handle_timeout` for a reconnection by the same user
+  (and, with a lease, the same client), and a break that leaves them without that caching closes them. Their
+  byte-range locks are released with the connection, and replayed CREATEs are not detected.
+- No persistent handles or security descriptors.
 
 [MS-FSA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/
 

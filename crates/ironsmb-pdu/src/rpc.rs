@@ -1,4 +1,4 @@
-//! Connection-oriented DCE/RPC over named pipes ([C706] chapter 12, [MS-RPCE] 2.2.2) and the one call this
+//! Connection-oriented DCE/RPC over named pipes (\[C706\] chapter 12, [MS-RPCE] 2.2.2) and the one call this
 //! crate needs: srvsvc `NetrShareEnum` ([MS-SRVS] 3.1.4.8), which lists the shares of a server.
 //!
 //! Only what share enumeration needs is implemented: BIND / BIND_ACK, REQUEST / RESPONSE / FAULT, without

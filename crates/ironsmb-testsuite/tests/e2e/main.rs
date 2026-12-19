@@ -2,6 +2,7 @@
 
 mod common;
 mod dfs;
+mod durable;
 mod leases;
 mod local;
 mod locks;

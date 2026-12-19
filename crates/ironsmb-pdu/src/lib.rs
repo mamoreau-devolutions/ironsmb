@@ -3,6 +3,7 @@
 mod body;
 mod create;
 pub mod dfs;
+pub mod durable;
 mod error;
 pub mod fscc;
 mod header;

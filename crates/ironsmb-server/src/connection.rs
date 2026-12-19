@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -24,7 +24,9 @@ use tracing::{debug, trace, warn};
 
 use crate::auth::Acceptor;
 use crate::config::{ServerConfig, Share};
-use crate::locks::{LockTable, Range};
+use crate::durable::{DurableInfo, DurableTable};
+use crate::handlers::{close_lost_durable, finish_open};
+use crate::locks::{LockTable, Owner, Range};
 use crate::notify::{Change, ChangeHub, Watch};
 use crate::oplocks::{Notice, OplockTable};
 use crate::pipe::SrvsvcPipe;
@@ -177,6 +179,11 @@ pub(crate) struct TreeConnect {
 
 pub(crate) struct Open {
     pub(crate) tree_id: u32,
+    /// `FileId.Persistent`; the volatile part is the key in [`Session::opens`]. They differ once a durable
+    /// open is reclaimed on a new connection.
+    pub(crate) persistent: u64,
+    /// Set when the open is durable.
+    pub(crate) durable: Option<DurableInfo>,
     pub(crate) path: PathBuf,
     /// Path relative to the share root, `\`-separated, empty for the root.
     pub(crate) relative: String,
@@ -221,7 +228,6 @@ pub(crate) struct Connection {
     pub(crate) preauth: PreauthHash,
     pub(crate) sessions: HashMap<u64, Session>,
     next_session_id: u64,
-    pub(crate) next_file_id: u64,
     credits: u32,
     /// Sessions logged off by the current frame, removed once its responses are sealed.
     pub(crate) logged_off: Vec<u64>,
@@ -233,6 +239,7 @@ pub(crate) struct Connection {
     pub(crate) pending_notifies: Vec<PendingNotify>,
     pub(crate) oplocks: Arc<OplockTable>,
     pub(crate) pending_creates: Vec<PendingCreate>,
+    pub(crate) durable: Arc<DurableTable>,
     next_async_id: u64,
     /// The frame being handled holds more than one request.
     pub(crate) in_compound: bool,
@@ -244,13 +251,13 @@ pub(crate) async fn serve(
     locks: Arc<LockTable>,
     changes: ChangeHub,
     oplocks: Arc<OplockTable>,
+    durable: Arc<DurableTable>,
     id: u64,
 ) -> io::Result<()> {
     let notices = oplocks.add_connection(id);
-    let mut connection = Connection::new(config, Arc::clone(&locks), changes, Arc::clone(&oplocks), id);
+    let mut connection = Connection::new(config, Arc::clone(&locks), changes, oplocks, durable, id);
     let result = run(stream, &mut connection, &locks, notices).await;
-    locks.release(id, None);
-    oplocks.remove_connection(id);
+    connection.disconnect();
     result
 }
 
@@ -373,12 +380,14 @@ impl Connection {
         locks: Arc<LockTable>,
         changes: ChangeHub,
         oplocks: Arc<OplockTable>,
+        durable: Arc<DurableTable>,
         id: u64,
     ) -> Self {
         Self {
             id,
             locks,
             oplocks,
+            durable,
             pending_creates: Vec::new(),
             pending_locks: Vec::new(),
             changes,
@@ -390,7 +399,6 @@ impl Connection {
             preauth: PreauthHash::default(),
             sessions: HashMap::new(),
             next_session_id: 0x0000_0400_0000_0001,
-            next_file_id: 1,
             credits: 1,
             logged_off: Vec::new(),
         }
@@ -588,7 +596,7 @@ impl Connection {
                 NtStatus::CANCELLED
             } else if self.locks.try_lock(
                 &pending.path,
-                crate::locks::Owner {
+                Owner {
                     connection: self.id,
                     file: pending.request.file_id.volatile,
                 },
@@ -1076,13 +1084,47 @@ impl Connection {
     }
 
     pub(crate) fn open(&mut self, session_id: u64, tree_id: u32, file_id: FileId) -> Result<&mut Open, Fail> {
-        if file_id.persistent != file_id.volatile {
-            return Err(NtStatus::FILE_CLOSED.into());
-        }
         self.session(session_id)?
             .opens
             .get_mut(&file_id.volatile)
-            .filter(|open| open.tree_id == tree_id)
+            .filter(|open| open.tree_id == tree_id && open.persistent == file_id.persistent)
             .ok_or(Fail::Status(NtStatus::FILE_CLOSED))
+    }
+
+    /// Closes the opens of a connection that ended, except the durable ones, which wait for their client to
+    /// reclaim them ([MS-SMB2] 3.3.7.1).
+    fn disconnect(&mut self) {
+        self.locks.release(self.id, None);
+        let connection = self.id;
+        let owner = |file| Owner { connection, file };
+        let mut durable = Vec::new();
+        for (_, session) in self.sessions.drain() {
+            for (id, open) in session.opens {
+                if open.durable.is_some() && self.oplocks.durable_qualifies(&open.path, owner(id)) {
+                    durable.push((id, open));
+                } else {
+                    finish_open(&self.locks, &self.changes, &self.oplocks, connection, id, open);
+                }
+            }
+        }
+        let keep: Vec<Owner> = durable.iter().map(|(id, _)| owner(*id)).collect();
+        // Breaks in progress end here: what is left may not be enough to stay durable.
+        self.oplocks.remove_connection(connection, &keep);
+        for (id, mut open) in durable {
+            match open.durable.take() {
+                Some(info) if self.oplocks.durable_qualifies(&open.path, owner(id)) => {
+                    debug!(path = %open.path.display(), "durable open kept");
+                    open.search = None;
+                    self.durable.park(open, info, owner(id));
+                }
+                _ => finish_open(&self.locks, &self.changes, &self.oplocks, connection, id, open),
+            }
+        }
+    }
+
+    /// Closes the disconnected durable opens of `path` that a break left without what keeps them durable
+    /// ([MS-SMB2] 3.3.4.6).
+    pub(crate) fn close_lost_durable(&self, path: &Path) {
+        close_lost_durable(&self.durable, &self.locks, &self.changes, &self.oplocks, path);
     }
 }

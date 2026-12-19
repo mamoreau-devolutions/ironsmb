@@ -19,7 +19,7 @@ pub use ironsmb_connector::{ClientConfig, ConnectionInfo, Credentials, Encryptio
 pub use ironsmb_pdu as pdu;
 pub use ironsmb_pdu::rpc::ShareInfo1;
 pub use oplock::{Break, Caching};
-pub use tree::{OpenOptions, Tree, Watcher};
+pub use tree::{DurableHandle, OpenOptions, Tree, Watcher};
 
 /// Connects to `\\server\share` (or `smb://server/share`), authenticates and connects to the share.
 pub async fn connect_share(unc: &str, credentials: &Credentials, config: ClientConfig) -> Result<Tree> {

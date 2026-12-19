@@ -3,6 +3,7 @@
 mod auth;
 mod config;
 mod connection;
+mod durable;
 mod fs;
 mod handlers;
 mod locks;

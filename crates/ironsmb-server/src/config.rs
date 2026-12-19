@@ -172,6 +172,12 @@ pub struct ServerConfig {
     /// How long an open waits for the holders of an oplock or a lease to acknowledge its break, before they
     /// lose it ([MS-SMB2] 3.3.2.1: 35 seconds by default).
     pub oplock_break_timeout: Duration,
+    /// Grants durable handles: opens holding a batch oplock or a lease with handle caching that survive the loss
+    /// of their connection ([MS-SMB2] 3.3.5.9.6, 3.3.5.9.10).
+    pub durable_handles: bool,
+    /// How long a durable open waits for its client after the connection broke, unless a version 2 request
+    /// asks for less (up to 300 seconds).
+    pub durable_handle_timeout: Duration,
     pub users: Vec<User>,
     pub shares: Vec<Share>,
 }
@@ -198,6 +204,8 @@ impl Default for ServerConfig {
             session_lifetime: None,
             leasing: true,
             oplock_break_timeout: Duration::from_secs(35),
+            durable_handles: true,
+            durable_handle_timeout: Duration::from_secs(60),
             users: Vec::new(),
             shares: Vec::new(),
         }

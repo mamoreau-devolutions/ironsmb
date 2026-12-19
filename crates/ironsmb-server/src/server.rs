@@ -3,14 +3,18 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
 
 use crate::config::ServerConfig;
 use crate::connection::serve;
+use crate::durable::DurableTable;
+use crate::handlers::finish_open;
 use crate::locks::LockTable;
 use crate::notify::ChangeHub;
 use crate::oplocks::OplockTable;
@@ -65,10 +69,20 @@ impl Server {
         let locks = Arc::new(LockTable::default());
         let changes = ChangeHub::default();
         let oplocks = Arc::new(OplockTable::default());
+        let durable = Arc::new(DurableTable::default());
+        let mut scavenger = tokio::time::interval(Duration::from_millis(250));
+        scavenger.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut next_connection = 0u64;
         loop {
             tokio::select! {
                 _ = &mut shutdown => return Ok(()),
+                // Durable opens nobody reclaimed in time ([MS-SMB2] 3.3.6.2).
+                now = scavenger.tick() => {
+                    for parked in durable.expired(now.into_std()) {
+                        debug!(path = %parked.open.path.display(), "durable open expired");
+                        finish_open(&locks, &changes, &oplocks, parked.owner.connection, parked.owner.file, parked.open);
+                    }
+                }
                 accepted = self.listener.accept() => {
                     let (stream, peer) = accepted?;
                     let _ = stream.set_nodelay(true);
@@ -77,10 +91,11 @@ impl Server {
                     let locks = Arc::clone(&locks);
                     let changes = changes.clone();
                     let oplocks = Arc::clone(&oplocks);
+                    let durable = Arc::clone(&durable);
                     next_connection += 1;
                     let id = next_connection;
                     connections.spawn(async move {
-                        if let Err(error) = serve(stream, config, locks, changes, oplocks, id).await {
+                        if let Err(error) = serve(stream, config, locks, changes, oplocks, durable, id).await {
                             debug!(%peer, %error, "connection ended");
                         }
                     });

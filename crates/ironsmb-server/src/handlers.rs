@@ -3,13 +3,17 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ironsmb_core::{ReadCursor, WriteBuf};
 use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, SigningAlgorithm};
 use ironsmb_pdu::dfs::{
     self, DfsReferral, DfsReferralRequest, DfsReferralResponse, ReferralEntryFlags, ReferralHeaderFlags,
+};
+use ironsmb_pdu::durable::{
+    DurableReconnectV2, DurableRequestV2, DurableResponseV2, decode_durable_reconnect_v1, durable_response_v1,
 };
 use ironsmb_pdu::fscc::{
     AccessMask, CreateAction, CreateDisposition, CreateOptions, DirectoryEntry, FileAction, FileAllInformation,
@@ -17,7 +21,9 @@ use ironsmb_pdu::fscc::{
     FileFsVolumeInformation, FileInformationClass, FileNotifyInformation, FileRenameInformation, FileTime,
     FsInformationClass, InfoType, OplockLevel, fsctl,
 };
-use ironsmb_pdu::oplock::{LeaseBreakAck, LeaseContext, OplockBreak, OplockBreakRequest, OplockBreakResponse};
+use ironsmb_pdu::oplock::{
+    LeaseBreakAck, LeaseContext, LeaseState, OplockBreak, OplockBreakRequest, OplockBreakResponse,
+};
 use ironsmb_pdu::rpc::{self, ShareInfo1};
 use ironsmb_pdu::{
     Capabilities, ChangeNotifyFlags, ChangeNotifyRequest, CipherId, CloseFlags, CloseResponse, Command,
@@ -36,6 +42,7 @@ use crate::config::Share;
 use crate::connection::{
     Connection, Fail, HandlerResult, Negotiated, Open, PendingLock, PendingNotify, Reply, Search, Session, TreeConnect,
 };
+use crate::durable::{DurableInfo, DurableTable, Parked, next_file_id};
 use crate::fs::{self as sfs, Attributes, CLUSTER_SIZE, status_from_io};
 use crate::locks::{LockTable, Owner, Range};
 use crate::notify::{ChangeHub, Watch};
@@ -474,6 +481,10 @@ impl Connection {
         let Some(share) = self.tree(session_id, tree_id)?.share.clone() else {
             return self.create_pipe(session_id, tree_id, request);
         };
+        let durable = self.durable_request(request)?;
+        if let DurableRequest::Reconnect { file_id, create_guid } = durable {
+            return self.reconnect_durable(session_id, tree_id, &share, request, file_id, create_guid);
+        }
         let name = if share.is_dfs() {
             dfs_normalize(&share, &request.name, dfs_operation)?
         } else {
@@ -524,9 +535,11 @@ impl Connection {
                     _ => None,
                 },
             };
-            if let Some(deadline) = self
+            let wait = self
                 .oplocks
-                .break_for_open(&path, requester, self.config.oplock_break_timeout)
+                .break_for_open(&path, requester, self.config.oplock_break_timeout);
+            self.close_lost_durable(&path);
+            if let Some(deadline) = wait
                 && may_wait
             {
                 debug!(path = %path.display(), "create waits for oplock breaks");
@@ -635,8 +648,7 @@ impl Connection {
             contexts.push(CreateContext::new(CreateContext::QUERY_MAXIMAL_ACCESS, data));
         }
 
-        let id = self.next_file_id;
-        self.next_file_id += 1;
+        let id = next_file_id();
         let file_id = FileId {
             persistent: id,
             volatile: id,
@@ -660,10 +672,50 @@ impl Connection {
         if let Some(lease) = lease {
             contexts.push(CreateContext::new(CreateContext::REQUEST_LEASE, lease.encode()));
         }
+        // Durable when asked for, with a batch oplock or handle caching ([MS-SMB2] 3.3.5.9.6, 3.3.5.9.10).
+        let caching_allows =
+            oplock_level == OplockLevel::BATCH || lease.is_some_and(|lease| lease.state.contains(LeaseState::HANDLE));
+        let durable = match durable {
+            DurableRequest::V1 | DurableRequest::V2(_) if is_dir || !caching_allows => None,
+            DurableRequest::V1 => {
+                contexts.push(CreateContext::new(
+                    CreateContext::DURABLE_HANDLE_REQUEST,
+                    durable_response_v1(),
+                ));
+                Some((None, self.config.durable_handle_timeout))
+            }
+            DurableRequest::V2(request) => {
+                let timeout = match request.timeout_ms {
+                    0 => self.config.durable_handle_timeout,
+                    ms => Duration::from_millis(u64::from(ms)).min(MAX_DURABLE_TIMEOUT),
+                };
+                let response = DurableResponseV2 {
+                    timeout_ms: u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX),
+                    persistent: false,
+                };
+                contexts.push(CreateContext::new(
+                    CreateContext::DURABLE_HANDLE_REQUEST_V2,
+                    response.encode(),
+                ));
+                Some((Some(request.create_guid), timeout))
+            }
+            DurableRequest::None | DurableRequest::Reconnect { .. } => None,
+        };
+        let user = self.session(session_id)?.user.clone();
+        let durable = durable.map(|(create_guid, timeout)| DurableInfo {
+            create_guid,
+            timeout,
+            user,
+            share: share.name.clone(),
+            client_guid,
+            lease_key: lease.map(|lease| lease.key),
+        });
         self.session(session_id)?.opens.insert(
             id,
             Open {
                 tree_id,
+                persistent: id,
+                durable,
                 path,
                 relative,
                 file,
@@ -680,6 +732,168 @@ impl Connection {
             oplock_level,
             flags: CreateResponseFlags::empty(),
             create_action: action,
+            creation_time: attributes.creation_time,
+            last_access_time: attributes.last_access_time,
+            last_write_time: attributes.last_write_time,
+            change_time: attributes.change_time,
+            allocation_size: attributes.allocation_size,
+            end_of_file: attributes.end_of_file,
+            file_attributes: attributes.file_attributes,
+            file_id,
+            contexts,
+        }));
+        reply.file_id = Some(file_id);
+        Ok(reply)
+    }
+
+    /// The durable handle contexts of a CREATE ([MS-SMB2] 3.3.5.9.6, 3.3.5.9.7, 3.3.5.9.10, 3.3.5.9.12).
+    fn durable_request(&self, request: &CreateRequest) -> Result<DurableRequest, Fail> {
+        let invalid = |_| Fail::Status(NtStatus::INVALID_PARAMETER);
+        let context = |name| find_create_context(&request.contexts, name).map(|c| c.data.as_slice());
+        let smb3 = self.negotiated()?.dialect.is_smb3();
+        let v1 = context(CreateContext::DURABLE_HANDLE_REQUEST).is_some();
+        let v1_reconnect = context(CreateContext::DURABLE_HANDLE_RECONNECT)
+            .map(decode_durable_reconnect_v1)
+            .transpose()
+            .map_err(invalid)?;
+        let (v2, v2_reconnect) = if smb3 {
+            (
+                context(CreateContext::DURABLE_HANDLE_REQUEST_V2)
+                    .map(DurableRequestV2::decode)
+                    .transpose()
+                    .map_err(invalid)?,
+                context(CreateContext::DURABLE_HANDLE_RECONNECT_V2)
+                    .map(DurableReconnectV2::decode)
+                    .transpose()
+                    .map_err(invalid)?,
+            )
+        } else {
+            (None, None)
+        };
+        let request = match (v1, v1_reconnect, v2, v2_reconnect) {
+            (_, Some(file_id), None, None) => DurableRequest::Reconnect {
+                file_id,
+                create_guid: None,
+            },
+            (false, None, None, Some(reconnect)) => DurableRequest::Reconnect {
+                file_id: reconnect.file_id,
+                create_guid: Some(reconnect.create_guid),
+            },
+            (true, None, None, None) => DurableRequest::V1,
+            (false, None, Some(request), None) => DurableRequest::V2(request),
+            (false, None, None, None) => DurableRequest::None,
+            _ => return Err(NtStatus::INVALID_PARAMETER.into()),
+        };
+        Ok(match request {
+            DurableRequest::V1 | DurableRequest::V2(_) if !self.config.durable_handles => DurableRequest::None,
+            request => request,
+        })
+    }
+
+    /// Reclaims a durable open after its connection broke ([MS-SMB2] 3.3.5.9.7, 3.3.5.9.12).
+    fn reconnect_durable(
+        &mut self,
+        session_id: u64,
+        tree_id: u32,
+        share: &Share,
+        request: &CreateRequest,
+        file_id: FileId,
+        create_guid: Option<[u8; 16]>,
+    ) -> HandlerResult {
+        let client_guid = self.negotiated()?.client_guid;
+        let tree_encrypt = self.tree(session_id, tree_id)?.encrypt;
+        let session = self.session(session_id)?;
+        let (user, encrypt) = (session.user.clone(), tree_encrypt || session.encrypt_data);
+        let requested = self.requested_caching(request);
+        let (lease_key, lease_v2) = match requested {
+            Requested::Lease(lease) => (Some(lease.key), lease.v2),
+            _ => (None, false),
+        };
+        let oplocks = Arc::clone(&self.oplocks);
+        let accept = |parked: &Parked| {
+            let info = &parked.info;
+            if info.create_guid != create_guid
+                || !info.share.eq_ignore_ascii_case(&share.name)
+                || info.lease_key != lease_key
+                || (info.lease_key.is_some() && info.client_guid != client_guid)
+                || !oplocks.durable_qualifies(&parked.open.path, parked.owner)
+            {
+                return Err(NtStatus::OBJECT_NAME_NOT_FOUND);
+            }
+            if !info.user.eq_ignore_ascii_case(&user) {
+                return Err(NtStatus::ACCESS_DENIED);
+            }
+            Ok(())
+        };
+        let Parked {
+            mut open,
+            mut info,
+            owner,
+            ..
+        } = match self.durable.take(file_id.persistent, accept) {
+            Some(Ok(parked)) => parked,
+            Some(Err(status)) => return Err(status.into()),
+            None => return Err(NtStatus::OBJECT_NAME_NOT_FOUND.into()),
+        };
+        let id = next_file_id();
+        let file_id = FileId {
+            persistent: open.persistent,
+            volatile: id,
+        };
+        let open_info = OpenInfo {
+            owner: Owner {
+                connection: self.id,
+                file: id,
+            },
+            session_id,
+            file_id,
+            client_guid,
+            encrypt,
+        };
+        let metadata = fs::metadata(&open.path);
+        let granted = self.oplocks.reattach(&open.path, owner, open_info, lease_v2);
+        let (Ok(metadata), Some((oplock_level, lease))) = (metadata, granted) else {
+            let path = open.path.clone();
+            finish_open(
+                &self.locks,
+                &self.changes,
+                &self.oplocks,
+                owner.connection,
+                owner.file,
+                open,
+            );
+            debug!(path = %path.display(), "durable open vanished");
+            return Err(NtStatus::OBJECT_NAME_NOT_FOUND.into());
+        };
+        debug!(path = %open.path.display(), "durable open reclaimed");
+        let mut contexts = Vec::new();
+        if let Some(lease) = lease {
+            contexts.push(CreateContext::new(CreateContext::REQUEST_LEASE, lease.encode()));
+        }
+        if create_guid.is_some() {
+            let response = DurableResponseV2 {
+                timeout_ms: u32::try_from(info.timeout.as_millis()).unwrap_or(u32::MAX),
+                persistent: false,
+            };
+            contexts.push(CreateContext::new(
+                CreateContext::DURABLE_HANDLE_REQUEST_V2,
+                response.encode(),
+            ));
+        } else {
+            contexts.push(CreateContext::new(
+                CreateContext::DURABLE_HANDLE_REQUEST,
+                durable_response_v1(),
+            ));
+        }
+        let attributes = Attributes::from_metadata(&metadata, &open.relative);
+        info.client_guid = client_guid;
+        open.tree_id = tree_id;
+        open.durable = Some(info);
+        self.session(session_id)?.opens.insert(id, open);
+        let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {
+            oplock_level,
+            flags: CreateResponseFlags::empty(),
+            create_action: CreateAction::OPENED,
             creation_time: attributes.creation_time,
             last_access_time: attributes.last_access_time,
             last_write_time: attributes.last_write_time,
@@ -771,8 +985,7 @@ impl Connection {
             share_type: rpc::STYPE_IPC | rpc::STYPE_SPECIAL,
             remark: "Remote IPC".to_owned(),
         });
-        let id = self.next_file_id;
-        self.next_file_id += 1;
+        let id = next_file_id();
         let file_id = FileId {
             persistent: id,
             volatile: id,
@@ -781,6 +994,8 @@ impl Connection {
             id,
             Open {
                 tree_id,
+                persistent: id,
+                durable: None,
                 path: std::path::PathBuf::new(),
                 relative: request.name.clone(),
                 file: None,
@@ -919,6 +1134,7 @@ impl Connection {
             Arc::clone(&self.oplocks),
             self.id,
         );
+        let durable = Arc::clone(&self.durable);
         let max_io = self.negotiated()?.max_io;
         if request.data.len() > max_io as usize {
             return Err(NtStatus::INVALID_PARAMETER.into());
@@ -954,6 +1170,7 @@ impl Connection {
         file.seek(position).map_err(|e| status_from_io(&e))?;
         file.write_all(&request.data).map_err(|e| status_from_io(&e))?;
         oplocks.break_for_write(&open.path, owner);
+        close_lost_durable(&durable, &locks, &changes, &oplocks, &open.path);
         changes.one(
             &open.path,
             FileAction::MODIFIED,
@@ -1403,6 +1620,7 @@ impl Connection {
         let mut cursor = ReadCursor::new(&request.buffer);
         let changes = self.changes.clone();
         let (oplocks, connection) = (Arc::clone(&self.oplocks), self.id);
+        let (durable, locks) = (Arc::clone(&self.durable), Arc::clone(&self.locks));
         {
             let open = self.open(session_id, tree_id, request.file_id)?;
             match class {
@@ -1433,6 +1651,7 @@ impl Connection {
                             file: request.file_id.volatile,
                         };
                         oplocks.break_for_write(&open.path, owner);
+                        close_lost_durable(&durable, &locks, &changes, &oplocks, &open.path);
                         changes.one(&open.path, FileAction::MODIFIED, CompletionFilter::SIZE);
                     }
                     return Ok(Reply::ok(ResponseBody::SetInfo));
@@ -1628,8 +1847,52 @@ fn dfs_normalize(share: &Share, name: &str, dfs_operation: bool) -> Result<Strin
     Ok(components.join("\\"))
 }
 
+/// Closes the disconnected durable opens of `path` that a break left without what keeps them durable
+/// ([MS-SMB2] 3.3.4.6).
+pub(crate) fn close_lost_durable(
+    durable: &DurableTable,
+    locks: &LockTable,
+    changes: &ChangeHub,
+    oplocks: &OplockTable,
+    path: &Path,
+) {
+    for parked in durable.take_where(|p| p.open.path == path && !oplocks.durable_qualifies(path, p.owner)) {
+        debug!(path = %path.display(), "durable open lost its caching");
+        finish_open(
+            locks,
+            changes,
+            oplocks,
+            parked.owner.connection,
+            parked.owner.file,
+            parked.open,
+        );
+    }
+}
+
+/// The longest a version 2 durable handle waits for its client ([MS-SMB2] 3.3.5.9.10).
+const MAX_DURABLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The durable handle part of a CREATE.
+enum DurableRequest {
+    None,
+    V1,
+    V2(DurableRequestV2),
+    /// Reclaims the open with this `FileId`; a version 2 reconnection names its `CreateGuid`.
+    Reconnect {
+        file_id: FileId,
+        create_guid: Option<[u8; 16]>,
+    },
+}
+
 /// Releases the locks of an open, closes it and deletes the file when asked to.
-fn finish_open(locks: &LockTable, changes: &ChangeHub, oplocks: &OplockTable, connection: u64, id: u64, open: Open) {
+pub(crate) fn finish_open(
+    locks: &LockTable,
+    changes: &ChangeHub,
+    oplocks: &OplockTable,
+    connection: u64,
+    id: u64,
+    open: Open,
+) {
     locks.release(connection, Some(id));
     oplocks.close(&open.path, Owner { connection, file: id });
     let Open {

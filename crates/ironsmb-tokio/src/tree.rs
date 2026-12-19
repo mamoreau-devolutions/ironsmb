@@ -1,16 +1,20 @@
 //! Tree connects (shares) and path-based operations.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ironsmb_connector::normalize_share_path;
+use ironsmb_pdu::durable::{
+    DurableReconnectV2, DurableRequestV2, DurableResponseV2, durable_reconnect_v1, durable_request_v1,
+};
 use ironsmb_pdu::fscc::{
     AccessMask, CreateDisposition, CreateOptions, FileAttributes, FileFsFullSizeInformation, FileRenameInformation,
     FsInformationClass, ImpersonationLevel, InfoType, OplockLevel, ShareAccess,
 };
 use ironsmb_pdu::oplock::{LeaseContext, LeaseKey, LeaseState};
 use ironsmb_pdu::{
-    Command, CompletionFilter, CreateContext, CreateRequest, CreateResponse, HeaderFlags, RequestBody, ResponseBody,
-    ShareCapabilities, ShareFlags, ShareType, TreeConnectResponse, find_create_context,
+    Command, CompletionFilter, CreateContext, CreateRequest, CreateResponse, FileId, HeaderFlags, RequestBody,
+    ResponseBody, ShareCapabilities, ShareFlags, ShareType, TreeConnectResponse, find_create_context,
 };
 
 use crate::client::Session;
@@ -31,6 +35,8 @@ pub struct OpenOptions {
     /// Lease to ask for ([`OpenOptions::lease`]), which takes precedence over `oplock` when the server supports
     /// leases.
     pub lease: Option<(LeaseKey, LeaseState)>,
+    /// Asks for a durable handle ([`OpenOptions::durable`]).
+    pub durable: bool,
 }
 
 impl Default for OpenOptions {
@@ -50,7 +56,17 @@ impl OpenOptions {
             attributes: FileAttributes::empty(),
             oplock: OplockLevel::NONE,
             lease: None,
+            durable: false,
         }
+    }
+
+    /// Asks for a durable handle: one the server keeps for a while when the connection breaks, so that
+    /// [`Tree::reconnect`] can reopen it on a new connection ([MS-SMB2] 3.2.4.3.5). Servers only make durable
+    /// the opens that hold a batch oplock or a lease with handle caching: ask for one too.
+    /// [`File::durable_handle`] tells whether the server granted it.
+    pub fn durable(mut self, durable: bool) -> Self {
+        self.durable = durable;
+        self
     }
 
     /// Asks for an oplock: `BATCH`, `EXCLUSIVE` or `II`. The server may grant less; see [`File::caching`].
@@ -232,7 +248,77 @@ impl Tree {
     pub async fn open(&self, path: &str, options: &OpenOptions) -> Result<File> {
         let name = normalize_share_path(path).map_err(|e| Error::InvalidInput(e.to_string()))?;
         let info = self.session.client().connection_info();
-        let (requested_oplock_level, contexts) = match options.lease {
+        let (requested_oplock_level, mut contexts) = self.caching_request(options.lease, options.oplock);
+        let mut create_guid = None;
+        if options.durable {
+            if info.dialect.is_smb3() {
+                let request = DurableRequestV2 {
+                    create_guid: new_lease_key(),
+                    ..DurableRequestV2::default()
+                };
+                create_guid = Some(request.create_guid);
+                contexts.push(CreateContext::new(
+                    CreateContext::DURABLE_HANDLE_REQUEST_V2,
+                    request.encode(),
+                ));
+            } else {
+                contexts.push(CreateContext::new(
+                    CreateContext::DURABLE_HANDLE_REQUEST,
+                    durable_request_v1(),
+                ));
+            }
+        }
+        let body = self.create(&name, options, requested_oplock_level, contexts).await?;
+        let durable = granted_durability(&body).map(|timeout| DurableHandle {
+            path: name,
+            options: options.clone(),
+            file_id: body.file_id,
+            create_guid,
+            timeout,
+        });
+        Ok(self.finish_open(body, durable))
+    }
+
+    /// Reopens a durable handle after its connection was lost ([MS-SMB2] 3.2.4.4), on this tree: a tree of the
+    /// same share, on a session of the same user. The file keeps its oplock or lease, and what was written
+    /// through it.
+    pub async fn reconnect(&self, handle: &DurableHandle) -> Result<File> {
+        let (requested_oplock_level, mut contexts) = self.caching_request(handle.lease(), handle.oplock());
+        match handle.create_guid {
+            Some(create_guid) => {
+                let reconnect = DurableReconnectV2 {
+                    file_id: handle.file_id,
+                    create_guid,
+                    persistent: false,
+                };
+                contexts.push(CreateContext::new(
+                    CreateContext::DURABLE_HANDLE_RECONNECT_V2,
+                    reconnect.encode(),
+                ));
+            }
+            None => contexts.push(CreateContext::new(
+                CreateContext::DURABLE_HANDLE_RECONNECT,
+                durable_reconnect_v1(handle.file_id),
+            )),
+        }
+        let body = self
+            .create(&handle.path, &handle.options, requested_oplock_level, contexts)
+            .await?;
+        let durable = DurableHandle {
+            file_id: body.file_id,
+            ..handle.clone()
+        };
+        Ok(self.finish_open(body, Some(durable)))
+    }
+
+    /// The oplock level and the lease context to ask for.
+    fn caching_request(
+        &self,
+        lease: Option<(LeaseKey, LeaseState)>,
+        oplock: OplockLevel,
+    ) -> (OplockLevel, Vec<CreateContext>) {
+        let info = self.session.client().connection_info();
+        match lease {
             Some((key, state)) if info.supports_leasing() => {
                 let lease = LeaseContext {
                     key,
@@ -243,8 +329,17 @@ impl Tree {
                 let context = CreateContext::new(CreateContext::REQUEST_LEASE, lease.encode());
                 (OplockLevel::LEASE, vec![context])
             }
-            _ => (options.oplock, Vec::new()),
-        };
+            _ => (oplock, Vec::new()),
+        }
+    }
+
+    async fn create(
+        &self,
+        name: &str,
+        options: &OpenOptions,
+        requested_oplock_level: OplockLevel,
+        contexts: Vec<CreateContext>,
+    ) -> Result<CreateResponse> {
         let request = CreateRequest {
             requested_oplock_level,
             impersonation_level: ImpersonationLevel::IMPERSONATION,
@@ -261,7 +356,7 @@ impl Tree {
                     format!("{prefix}\\{name}")
                 }
             } else {
-                name
+                name.to_owned()
             },
             contexts,
         };
@@ -284,6 +379,10 @@ impl Tree {
         let ResponseBody::Create(body) = response.body else {
             return Err(Error::protocol("unexpected CREATE response"));
         };
+        Ok(body)
+    }
+
+    fn finish_open(&self, body: CreateResponse, durable: Option<DurableHandle>) -> File {
         let caching = granted_caching(&body);
         let mut file = File::new(self.clone(), body);
         if caching != Caching::None {
@@ -297,7 +396,10 @@ impl Tree {
             self.session.client().connection().register_open(&record);
             file.set_record(record);
         }
-        Ok(file)
+        if let Some(durable) = durable {
+            file.set_durable(durable);
+        }
+        file
     }
 
     /// Watches a directory for changes (see [`File::change_notify`]).
@@ -477,5 +579,65 @@ fn granted_caching(response: &CreateResponse) -> Caching {
             })
             .unwrap_or_default(),
         level => Caching::Oplock(level),
+    }
+}
+
+/// The durability a CREATE response grants: `Some(timeout)` (`None` when the server did not say).
+fn granted_durability(response: &CreateResponse) -> Option<Option<Duration>> {
+    if let Some(context) = find_create_context(&response.contexts, CreateContext::DURABLE_HANDLE_REQUEST_V2) {
+        let timeout = DurableResponseV2::decode(&context.data)
+            .ok()
+            .map(|r| Duration::from_millis(u64::from(r.timeout_ms)));
+        return Some(timeout);
+    }
+    find_create_context(&response.contexts, CreateContext::DURABLE_HANDLE_REQUEST).map(|_| None)
+}
+
+/// What it takes to reopen a durable handle after a disconnection ([`File::durable_handle`],
+/// [`Tree::reconnect`]).
+#[derive(Debug, Clone)]
+pub struct DurableHandle {
+    path: String,
+    options: OpenOptions,
+    file_id: FileId,
+    /// Version 2 (SMB 3.x).
+    create_guid: Option<[u8; 16]>,
+    timeout: Option<Duration>,
+}
+
+impl DurableHandle {
+    /// Path of the file in its share.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn file_id(&self) -> FileId {
+        self.file_id
+    }
+
+    /// How long the server keeps the handle after a disconnection, when it said.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// Version 2 durable handle (SMB 3.x), identified by a create GUID.
+    pub fn is_v2(&self) -> bool {
+        self.create_guid.is_some()
+    }
+
+    fn lease(&self) -> Option<(LeaseKey, LeaseState)> {
+        self.options.lease
+    }
+
+    fn oplock(&self) -> OplockLevel {
+        self.options.oplock
+    }
+
+    /// Updates the lease state to ask for on reconnection.
+    pub(crate) fn with_caching(mut self, caching: Caching) -> Self {
+        if let (Caching::Lease { key, state, .. }, Some(lease)) = (caching, self.options.lease.as_mut()) {
+            *lease = (key, state);
+        }
+        self
     }
 }

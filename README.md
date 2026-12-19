@@ -29,9 +29,11 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **Oplocks and leases**: opens can ask for an oplock or a lease (version 1 or 2, shared by opens with the
   same key); the client acknowledges breaks, `File::caching` shows the current state and `Client::breaks`
   reports each break
+- **Durable handles**: `OpenOptions::durable` asks for one (version 1, or version 2 on SMB 3.x); after a lost
+  connection, `Tree::reconnect` reopens the file on a new connection with its oplock or lease
 - **Test server**: a small SMB2/SMB3 server backed by local directories, used for end-to-end tests of every
   dialect, signing algorithm and cipher, and of session expiry, locks, DFS namespaces, share enumeration,
-  change notifications, oplocks and leases
+  change notifications, oplocks, leases and durable handles
 
 ## Crates
 
@@ -108,8 +110,10 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 
 ## Known limitations
 
-- Durable and persistent handles, multichannel, SMB Direct (RDMA), QUIC transport, compression and
-  directory leases are not implemented.
+- Persistent handles, multichannel, SMB Direct (RDMA), QUIC transport, compression and directory leases are
+  not implemented.
+- Durable handles are not reclaimed by the client on its own: the application calls `Tree::reconnect` on a
+  new connection made with the same `ClientConfig` (a lease is tied to its `ClientGuid`).
 - The client caches no data or handles: it holds oplocks and leases for the application to use, and
   acknowledges breaks at once.
 - DFS: domain-based namespaces need the domain and DC referrals of [MS-DFSC], which are not implemented

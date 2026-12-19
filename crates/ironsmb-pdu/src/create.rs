@@ -59,6 +59,12 @@ impl CreateContext {
     pub const QUERY_ON_DISK_ID: &'static [u8; 4] = b"QFid";
     /// Durable handle request (`SMB2_CREATE_DURABLE_HANDLE_REQUEST`).
     pub const DURABLE_HANDLE_REQUEST: &'static [u8; 4] = b"DHnQ";
+    /// Durable handle reconnect (`SMB2_CREATE_DURABLE_HANDLE_RECONNECT`).
+    pub const DURABLE_HANDLE_RECONNECT: &'static [u8; 4] = b"DHnC";
+    /// Durable handle request, version 2 (`SMB2_CREATE_DURABLE_HANDLE_REQUEST_V2`, SMB 3.x).
+    pub const DURABLE_HANDLE_REQUEST_V2: &'static [u8; 4] = b"DH2Q";
+    /// Durable handle reconnect, version 2 (`SMB2_CREATE_DURABLE_HANDLE_RECONNECT_V2`, SMB 3.x).
+    pub const DURABLE_HANDLE_RECONNECT_V2: &'static [u8; 4] = b"DH2C";
     /// Lease request (`SMB2_CREATE_REQUEST_LEASE`).
     pub const REQUEST_LEASE: &'static [u8; 4] = b"RqLs";
     /// Timewarp token (`SMB2_CREATE_TIMEWARP_TOKEN`).

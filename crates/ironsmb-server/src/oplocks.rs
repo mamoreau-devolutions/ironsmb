@@ -7,7 +7,7 @@
 //! - a write or a truncation breaks the level II oplocks and read caching leases of the other opens, without
 //!   waiting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -135,12 +135,17 @@ impl OplockTable {
         rx
     }
 
-    /// Forgets a connection and its opens.
-    pub(crate) fn remove_connection(&self, connection: u64) {
+    /// Forgets a connection and its opens, except the durable opens in `keep`, which keep their grants without a
+    /// connection.
+    pub(crate) fn remove_connection(&self, connection: u64, keep: &[Owner]) {
         self.lock_connections().remove(&connection);
+        let connected = self.connected();
         let mut files = self.lock_files();
         for entry in files.values_mut() {
-            entry.opens.retain(|o| o.info.owner.connection != connection);
+            entry
+                .opens
+                .retain(|o| o.info.owner.connection != connection || keep.contains(&o.info.owner));
+            settle_disconnected(entry, &connected);
         }
         Self::prune(&mut files);
         drop(files);
@@ -172,70 +177,117 @@ impl OplockTable {
     }
 
     /// Breaks what conflicts with a new open of `path` by `requester`. Returns when the open has to wait for
-    /// acknowledgments, the time the last of these breaks expires.
+    /// acknowledgments, the time the last of these breaks expires. Holders whose connection is gone (durable
+    /// opens) lose what the break takes at once.
     pub(crate) fn break_for_open(&self, path: &Path, requester: Requester, timeout: Duration) -> Option<Instant> {
         let now = Instant::now();
+        let connected = self.connected();
         let mut notices = Vec::new();
-        let mut wait: Option<Instant> = None;
-        let mut extend = |deadline: Instant| wait = Some(wait.map_or(deadline, |w| w.max(deadline)));
-        {
+        let wait = {
             let mut files = self.lock_files();
             let entry = files.get_mut(path)?;
             for open in &mut entry.opens {
-                if let OpenCaching::Oplock { level, breaking_to } = &mut open.caching {
-                    if let Some((_, deadline)) = breaking_to {
-                        extend(*deadline);
-                    } else if rank(*level) > rank(OplockLevel::II) {
-                        let deadline = now + timeout;
-                        *breaking_to = Some((OplockLevel::II, deadline));
-                        extend(deadline);
-                        notices.push((
-                            open.info,
-                            OplockBreakResponse::Oplock(OplockBreak {
-                                oplock_level: OplockLevel::II,
-                                file_id: open.info.file_id,
-                            }),
-                        ));
-                    }
+                if let OpenCaching::Oplock {
+                    level,
+                    breaking_to: breaking_to @ None,
+                } = &mut open.caching
+                    && rank(*level) > rank(OplockLevel::II)
+                {
+                    *breaking_to = Some((OplockLevel::II, now + timeout));
+                    notices.push((
+                        open.info,
+                        OplockBreakResponse::Oplock(OplockBreak {
+                            oplock_level: OplockLevel::II,
+                            file_id: open.info.file_id,
+                        }),
+                    ));
                 }
             }
             for lease in &mut entry.leases {
                 let same = requester.lease_key == Some(lease.key) && requester.client_guid == lease.client_guid;
-                if same {
+                if same || lease.breaking_to.is_some() || !lease.state.contains(LeaseState::WRITE) {
                     continue;
                 }
-                if let Some((_, deadline)) = lease.breaking_to {
-                    extend(deadline);
-                } else if lease.state.contains(LeaseState::WRITE) {
-                    let new_state = lease.state - LeaseState::WRITE;
-                    let deadline = now + timeout;
-                    lease.breaking_to = Some((new_state, deadline));
-                    extend(deadline);
-                    if lease.v2 {
-                        lease.epoch = lease.epoch.wrapping_add(1);
-                    }
-                    let notification = LeaseBreakNotification {
-                        new_epoch: if lease.v2 { lease.epoch } else { 0 },
-                        ack_required: true,
-                        lease_key: lease.key,
-                        current_state: lease.state,
-                        new_state,
-                    };
-                    if let Some(open) = entry
-                        .opens
-                        .iter()
-                        .find(|o| o.caching == OpenCaching::Lease(lease.key) && o.info.client_guid == lease.client_guid)
-                    {
-                        notices.push((open.info, OplockBreakResponse::LeaseNotification(notification)));
-                    }
+                let new_state = lease.state - LeaseState::WRITE;
+                lease.breaking_to = Some((new_state, now + timeout));
+                if lease.v2 {
+                    lease.epoch = lease.epoch.wrapping_add(1);
+                }
+                let notification = LeaseBreakNotification {
+                    new_epoch: if lease.v2 { lease.epoch } else { 0 },
+                    ack_required: true,
+                    lease_key: lease.key,
+                    current_state: lease.state,
+                    new_state,
+                };
+                if let Some(open) = lease_holder(&entry.opens, lease, &connected) {
+                    notices.push((open.info, OplockBreakResponse::LeaseNotification(notification)));
                 }
             }
-        }
+            settle_disconnected(entry, &connected);
+            pending_deadline(entry)
+        };
         for (open, body) in notices {
             debug!(?body, "break for an open");
             self.send(&open, body);
         }
         wait
+    }
+
+    fn connected(&self) -> HashSet<u64> {
+        self.lock_connections().keys().copied().collect()
+    }
+
+    /// `true` while the open keeps what a durable handle needs: a batch oplock, or a lease with handle caching
+    /// ([MS-SMB2] 3.3.5.9.7).
+    pub(crate) fn durable_qualifies(&self, path: &Path, owner: Owner) -> bool {
+        let files = self.lock_files();
+        let Some(entry) = files.get(path) else {
+            return false;
+        };
+        let Some(open) = entry.opens.iter().find(|o| o.info.owner == owner) else {
+            return false;
+        };
+        match open.caching {
+            OpenCaching::Oplock { level, .. } => level == OplockLevel::BATCH,
+            OpenCaching::Lease(key) => entry.leases.iter().any(|l| {
+                l.key == key && l.client_guid == open.info.client_guid && l.state.contains(LeaseState::HANDLE)
+            }),
+            OpenCaching::None => false,
+        }
+    }
+
+    /// Moves a reclaimed durable open to its new connection; returns its oplock level and lease.
+    pub(crate) fn reattach(
+        &self,
+        path: &Path,
+        old: Owner,
+        info: OpenInfo,
+        lease_v2: bool,
+    ) -> Option<(OplockLevel, Option<LeaseContext>)> {
+        let mut files = self.lock_files();
+        let entry = files.get_mut(path)?;
+        let open = entry.opens.iter_mut().find(|o| o.info.owner == old)?;
+        open.info = info;
+        let caching = open.caching;
+        match caching {
+            OpenCaching::Oplock { level, .. } => Some((level, None)),
+            OpenCaching::Lease(key) => {
+                let lease = entry
+                    .leases
+                    .iter()
+                    .find(|l| l.key == key && l.client_guid == info.client_guid)?;
+                let context = LeaseContext {
+                    key,
+                    state: lease.state,
+                    v2: lease_v2,
+                    epoch: if lease_v2 { lease.epoch } else { 0 },
+                    ..LeaseContext::default()
+                };
+                Some((OplockLevel::LEASE, Some(context)))
+            }
+            OpenCaching::None => Some((OplockLevel::NONE, None)),
+        }
     }
 
     /// Breaks the level II oplocks and the read caching of the other opens of `path`, before `writer` changes
@@ -306,6 +358,8 @@ impl OplockTable {
                 }
                 lease_notices.push(((lease.client_guid, lease.key), notification));
             }
+            let connected = self.connected();
+            settle_disconnected(entry, &connected);
             for ((guid, key), notification) in lease_notices {
                 if let Some(open) = entry
                     .opens
@@ -514,6 +568,56 @@ impl OplockTable {
     }
 }
 
+/// An open of `lease` to send its break to: one whose connection is alive.
+fn lease_holder<'a>(opens: &'a [OpenEntry], lease: &Lease, connected: &HashSet<u64>) -> Option<&'a OpenEntry> {
+    opens.iter().find(|o| {
+        o.caching == OpenCaching::Lease(lease.key)
+            && o.info.client_guid == lease.client_guid
+            && connected.contains(&o.info.owner.connection)
+    })
+}
+
+/// Ends at once the breaks no connection can acknowledge: the holders get what the break offered.
+fn settle_disconnected(entry: &mut FileEntry, connected: &HashSet<u64>) {
+    for open in &mut entry.opens {
+        if let OpenCaching::Oplock {
+            breaking_to: Some((level, _)),
+            ..
+        } = open.caching
+            && !connected.contains(&open.info.owner.connection)
+        {
+            open.caching = OpenCaching::Oplock {
+                level,
+                breaking_to: None,
+            };
+        }
+    }
+    for lease in &mut entry.leases {
+        if let Some((state, _)) = lease.breaking_to
+            && lease_holder(&entry.opens, lease, connected).is_none()
+        {
+            lease.state = state;
+            lease.breaking_to = None;
+        }
+    }
+}
+
+/// When the last break of a file in progress expires.
+fn pending_deadline(entry: &FileEntry) -> Option<Instant> {
+    let opens = entry.opens.iter().filter_map(|o| match o.caching {
+        OpenCaching::Oplock {
+            breaking_to: Some((_, deadline)),
+            ..
+        } => Some(deadline),
+        _ => None,
+    });
+    let leases = entry
+        .leases
+        .iter()
+        .filter_map(|l| l.breaking_to.map(|(_, deadline)| deadline));
+    opens.chain(leases).max()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,6 +728,7 @@ mod tests {
     #[test]
     fn expired_breaks_downgrade() {
         let table = OplockTable::default();
+        let _notices = table.add_connection(1);
         let path = Path::new("/f");
         table.grant(path, info(1, 1, GUID_A), Requested::Oplock(OplockLevel::EXCLUSIVE));
         let requester = Requester {
@@ -633,5 +738,29 @@ mod tests {
         let deadline = table.break_for_open(path, requester, Duration::ZERO).expect("waits");
         table.expire(path, deadline);
         assert!(table.break_for_open(path, requester, Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn disconnected_holders_lose_caching_at_once() {
+        let table = OplockTable::default();
+        let _notices = table.add_connection(1);
+        let path = Path::new("/f");
+        let batch = info(1, 1, GUID_A);
+        let leased = info(1, 2, GUID_A);
+        table.grant(path, batch, Requested::Oplock(OplockLevel::BATCH));
+        assert!(table.durable_qualifies(path, batch.owner));
+        // The connection goes; both opens stay, as durable opens do.
+        table.remove_connection(1, &[batch.owner]);
+        assert!(table.durable_qualifies(path, batch.owner), "nothing broke yet");
+        let requester = Requester {
+            client_guid: GUID_B,
+            lease_key: None,
+        };
+        assert!(
+            table.break_for_open(path, requester, Duration::from_secs(1)).is_none(),
+            "no connection to wait for"
+        );
+        assert!(!table.durable_qualifies(path, batch.owner), "level II is not enough");
+        assert!(!table.durable_qualifies(path, leased.owner), "never granted");
     }
 }
