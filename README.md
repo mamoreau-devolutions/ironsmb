@@ -31,9 +31,12 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
   reports each break
 - **Durable handles**: `OpenOptions::durable` asks for one (version 1, or version 2 on SMB 3.x); after a lost
   connection, `Tree::reconnect` reopens the file on a new connection with its oplock or lease
+- **Multichannel** (SMB 3.x): `Session::network_interfaces` lists the server's interfaces
+  (`FSCTL_QUERY_NETWORK_INTERFACE_INFO`), `Session::add_channel` binds another connection to the session with
+  its own signing key, requests take turns on the channels, and the session goes on when one of them is lost
 - **Test server**: a small SMB2/SMB3 server backed by local directories, used for end-to-end tests of every
   dialect, signing algorithm and cipher, and of session expiry, locks, DFS namespaces, share enumeration,
-  change notifications, oplocks, leases and durable handles
+  change notifications, oplocks, leases, durable handles and multichannel
 
 ## Crates
 
@@ -110,8 +113,10 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 
 ## Known limitations
 
-- Persistent handles, multichannel, SMB Direct (RDMA), QUIC transport, compression and directory leases are
-  not implemented.
+- Persistent handles, SMB Direct (RDMA), QUIC transport, compression and directory leases are not
+  implemented.
+- Multichannel: the client adds the channels it is asked to (it picks no interfaces on its own), spreads
+  requests round robin without regard to link speed, and does not replay a request lost with its channel.
 - Durable handles are not reclaimed by the client on its own: the application calls `Tree::reconnect` on a
   new connection made with the same `ClientConfig` (a lease is tied to its `ClientGuid`).
 - The client caches no data or handles: it holds oplocks and leases for the application to use, and

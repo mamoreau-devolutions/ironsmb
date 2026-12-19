@@ -12,7 +12,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, warn};
 
 use crate::config::ServerConfig;
-use crate::connection::serve;
+use crate::connection::{SessionTable, Shared, serve};
 use crate::durable::DurableTable;
 use crate::handlers::finish_open;
 use crate::locks::LockTable;
@@ -66,10 +66,21 @@ impl Server {
     async fn run_until(self, mut shutdown: oneshot::Receiver<()>) -> io::Result<()> {
         // Dropping the set aborts the connections when the server stops.
         let mut connections = JoinSet::new();
-        let locks = Arc::new(LockTable::default());
-        let changes = ChangeHub::default();
-        let oplocks = Arc::new(OplockTable::default());
-        let durable = Arc::new(DurableTable::default());
+        let shared = Shared {
+            config: Arc::clone(&self.config),
+            locks: Arc::new(LockTable::default()),
+            changes: ChangeHub::default(),
+            oplocks: Arc::new(OplockTable::default()),
+            durable: Arc::new(DurableTable::default()),
+            sessions: Arc::new(SessionTable::default()),
+        };
+        let Shared {
+            locks,
+            changes,
+            oplocks,
+            durable,
+            ..
+        } = shared.clone();
         let mut scavenger = tokio::time::interval(Duration::from_millis(250));
         scavenger.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut next_connection = 0u64;
@@ -80,22 +91,18 @@ impl Server {
                 now = scavenger.tick() => {
                     for parked in durable.expired(now.into_std()) {
                         debug!(path = %parked.open.path.display(), "durable open expired");
-                        finish_open(&locks, &changes, &oplocks, parked.owner.connection, parked.owner.file, parked.open);
+                        finish_open(&locks, &changes, &oplocks, parked.owner.file, parked.open);
                     }
                 }
                 accepted = self.listener.accept() => {
                     let (stream, peer) = accepted?;
                     let _ = stream.set_nodelay(true);
                     debug!(%peer, "connection accepted");
-                    let config = Arc::clone(&self.config);
-                    let locks = Arc::clone(&locks);
-                    let changes = changes.clone();
-                    let oplocks = Arc::clone(&oplocks);
-                    let durable = Arc::clone(&durable);
+                    let shared = shared.clone();
                     next_connection += 1;
                     let id = next_connection;
                     connections.spawn(async move {
-                        if let Err(error) = serve(stream, config, locks, changes, oplocks, durable, id).await {
+                        if let Err(error) = serve(stream, shared, id).await {
                             debug!(%peer, %error, "connection ended");
                         }
                     });

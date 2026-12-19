@@ -17,6 +17,7 @@ pub use file::{DirectoryChanges, DirectoryEntry, File, Metadata};
 pub use ironsmb_connector as connector;
 pub use ironsmb_connector::{ClientConfig, ConnectionInfo, Credentials, EncryptionMode, SessionInfo, UncPath};
 pub use ironsmb_pdu as pdu;
+pub use ironsmb_pdu::network::NetworkInterfaceInfo;
 pub use ironsmb_pdu::rpc::ShareInfo1;
 pub use oplock::{Break, Caching};
 pub use tree::{DurableHandle, OpenOptions, Tree, Watcher};

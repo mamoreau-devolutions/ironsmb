@@ -11,6 +11,7 @@ mod io;
 mod ioctl;
 mod message;
 mod negotiate;
+pub mod network;
 pub mod oplock;
 mod query;
 pub mod rpc;

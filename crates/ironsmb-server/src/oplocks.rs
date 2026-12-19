@@ -238,6 +238,17 @@ impl OplockTable {
         self.lock_connections().keys().copied().collect()
     }
 
+    /// Moves an open to another connection of its session, which gets its break notifications.
+    pub(crate) fn rehome(&self, path: &Path, old: Owner, connection: u64) {
+        let mut files = self.lock_files();
+        if let Some(open) = files
+            .get_mut(path)
+            .and_then(|entry| entry.opens.iter_mut().find(|o| o.info.owner == old))
+        {
+            open.info.owner.connection = connection;
+        }
+    }
+
     /// `true` while the open keeps what a durable handle needs: a batch oplock, or a lease with handle caching
     /// ([MS-SMB2] 3.3.5.9.7).
     pub(crate) fn durable_qualifies(&self, path: &Path, owner: Owner) -> bool {

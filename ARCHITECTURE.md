@@ -33,6 +33,7 @@ Wire formats of [MS-SMB2] section 2 and [MS-FSCC]:
   `NetrShareEnum`
 - `oplock`: lease create contexts and OPLOCK_BREAK notifications, acknowledgments and responses
 - `durable`: durable handle request, response and reconnect create contexts (versions 1 and 2)
+- `network`: NETWORK_INTERFACE_INFO, the output of `FSCTL_QUERY_NETWORK_INTERFACE_INFO`
 
 ## ironsmb-crypto
 
@@ -84,6 +85,11 @@ credentials). Kerberos steps may block on the KDC, so the driver runs them on a 
   caller is kept for a moment.
 - Durable handles: a durable `File` keeps what its CREATE asked for (path, options, `FileId`, `CreateGuid`);
   `Tree::reconnect` sends it back with a reconnect context and the lease key.
+- Multichannel: a `Session` keeps its channels, each a `Client` with its own signing key (the encryption keys
+  are the session's), and picks the next open one for each request. Binding runs a SESSION_SETUP with the
+  BINDING flag through the connector's `SessionSetup::bind`, signed with the session's key; the channel key
+  comes from the new authentication (and, on 3.1.1, the new connection's preauthentication hash). The
+  channels share one break registry, so a break reaches the open whatever connection it arrives on.
 - Cancel ordering: the CANCEL of a dropped request is queued and written before the next request, so a
   cancelled CHANGE_NOTIFY cannot be completed by what a later request changes.
 
@@ -94,7 +100,9 @@ table shared by the connections. A blocked LOCK stays pending in its connection,
 time a lock is released. Two more shared tables work the same way: change notifications (a broadcast of the
 changes made through the server, buffered by each watching handle) and oplocks and leases (a CREATE that has
 to wait for breaks stays pending; break notifications reach the holder's connection through a channel). Durable opens of a connection that ends move to a fourth table until they are
-reclaimed, broken or expired. It negotiates
+reclaimed, broken or expired. Sessions live in a fifth table, as multichannel binds them to more than one
+connection: a connection works on them while it handles a frame, and each open records the connection that
+holds its locks and oplock, which another channel takes over when that connection ends. It negotiates
 every dialect (with configurable signing algorithms and ciphers), authenticates users with the sspi-rs
 Negotiate acceptor (NTLM), signs and encrypts per session or per share, and serves directories with
 `std::fs`, confining paths to the share. It exists so the client can be tested end to end in CI without a

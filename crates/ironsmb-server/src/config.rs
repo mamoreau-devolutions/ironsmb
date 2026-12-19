@@ -178,6 +178,8 @@ pub struct ServerConfig {
     /// How long a durable open waits for its client after the connection broke, unless a version 2 request
     /// asks for less (up to 300 seconds).
     pub durable_handle_timeout: Duration,
+    /// Lets clients bind more connections to their SMB 3.x sessions (`SMB2_GLOBAL_CAP_MULTI_CHANNEL`).
+    pub multichannel: bool,
     pub users: Vec<User>,
     pub shares: Vec<Share>,
 }
@@ -206,6 +208,7 @@ impl Default for ServerConfig {
             oplock_break_timeout: Duration::from_secs(35),
             durable_handles: true,
             durable_handle_timeout: Duration::from_secs(60),
+            multichannel: true,
             users: Vec::new(),
             shares: Vec::new(),
         }

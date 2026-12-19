@@ -1,8 +1,9 @@
 //! Connection establishment, sessions and tree connects.
 
 use std::borrow::Cow;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use ironsmb_connector::{
@@ -10,6 +11,7 @@ use ironsmb_connector::{
 };
 use ironsmb_pdu::dfs::{DfsReferralRequest, DfsReferralResponse};
 use ironsmb_pdu::fscc::fsctl;
+use ironsmb_pdu::network::NetworkInterfaceInfo;
 use ironsmb_pdu::{
     Command, Dialect, FileId, HeaderFlags, IoctlFlags, IoctlRequest, NtStatus, RequestBody, ResponseBody, ShareFlags,
     ShareType, TreeConnectRequest, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse,
@@ -40,6 +42,10 @@ pub struct Client {
     connection: Connection,
     info: Arc<ConnectionInfo>,
     limits: Limits,
+    /// The configuration it negotiated with, for more channels of its sessions.
+    config: Arc<ClientConfig>,
+    /// The server's address, when the client connected over TCP.
+    peer: Option<SocketAddr>,
 }
 
 impl Client {
@@ -47,7 +53,10 @@ impl Client {
     pub async fn connect(addr: impl ToSocketAddrs, server_name: &str, config: ClientConfig) -> Result<Self> {
         let stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
-        Self::connect_stream(stream, server_name, config).await
+        let peer = stream.peer_addr().ok();
+        let mut client = Self::connect_stream(stream, server_name, config).await?;
+        client.peer = peer;
+        Ok(client)
     }
 
     /// Negotiates over an established transport (Direct TCP framing).
@@ -56,6 +65,7 @@ impl Client {
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
         let connection = Connection::start(stream);
+        let kept = Arc::new(config.clone());
         let mut negotiator = Negotiator::new(config, server_name)?;
         let request = Request::new(RequestBody::Negotiate(negotiator.request().clone()));
         let mut sent_bytes = Vec::new();
@@ -77,6 +87,8 @@ impl Client {
             connection,
             info: Arc::new(info),
             limits,
+            config: kept,
+            peer: None,
         })
     }
 
@@ -138,6 +150,8 @@ impl Client {
                 credentials: std::sync::Mutex::new(credentials.clone()),
                 gate: tokio::sync::RwLock::new(()),
                 generation: AtomicU64::new(0),
+                channels: std::sync::RwLock::new(Vec::new()),
+                next_channel: AtomicUsize::new(0),
             }),
         })
     }
@@ -222,6 +236,17 @@ struct SessionShared {
     gate: tokio::sync::RwLock<()>,
     /// Number of successful reauthentications.
     generation: AtomicU64,
+    /// Connections bound to the session after the first one ([MS-SMB2] 3.2.1.8).
+    channels: std::sync::RwLock<Vec<Channel>>,
+    /// Spreads requests over the channels.
+    next_channel: AtomicUsize,
+}
+
+/// A connection of a session, with the keys that protect the session's messages on it.
+#[derive(Debug, Clone)]
+struct Channel {
+    client: Client,
+    crypto: Arc<SessionCrypto>,
 }
 
 impl Session {
@@ -283,7 +308,7 @@ impl Session {
                 .shared
                 .credentials
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
         };
         let setup = SessionSetup::reauthenticate(
@@ -298,18 +323,14 @@ impl Session {
             .await;
         match result {
             Ok(SessionStep::Reauthenticated) => {
-                *self
-                    .shared
-                    .credentials
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = credentials;
+                *self.shared.credentials.lock().unwrap_or_else(PoisonError::into_inner) = credentials;
                 self.shared.generation.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             }
             Ok(_) => Err(Error::protocol("unexpected end of the reauthentication")),
             Err(error) => {
                 // The server removed the session.
-                self.client.connection.unregister_session(self.info.session_id);
+                self.unregister_everywhere();
                 Err(error)
             }
         }
@@ -339,9 +360,10 @@ impl Session {
     ) -> Result<Response> {
         let gate = self.shared.gate.read().await;
         let generation = self.reauthentications();
-        let mut request = self.request(Cow::Borrowed(&body), tree_id, encrypt, payload_size);
+        let channel = self.next_channel();
+        let mut request = self.request(&channel.crypto, Cow::Borrowed(&body), tree_id, encrypt, payload_size);
         request.flags = flags;
-        let response = self.client.connection.send(request).await?;
+        let response = channel.client.connection.send(request).await?;
         drop(gate);
         if response.header.status != NtStatus::NETWORK_SESSION_EXPIRED {
             return Ok(response);
@@ -349,13 +371,15 @@ impl Session {
         tracing::debug!(session_id = self.info.session_id, "session expired, reauthenticating");
         self.reauthenticate_after(generation, false, None).await?;
         let _gate = self.shared.gate.read().await;
-        let mut request = self.request(Cow::Owned(body), tree_id, encrypt, payload_size);
+        let channel = self.next_channel();
+        let mut request = self.request(&channel.crypto, Cow::Owned(body), tree_id, encrypt, payload_size);
         request.flags = flags;
-        self.client.connection.send(request).await
+        channel.client.connection.send(request).await
     }
 
     fn request<'a>(
-        &'a self,
+        &self,
+        crypto: &'a SessionCrypto,
         body: Cow<'a, RequestBody>,
         tree_id: u32,
         encrypt: bool,
@@ -365,10 +389,167 @@ impl Session {
             body,
             session_id: self.info.session_id,
             tree_id,
-            session: Some(&self.crypto),
+            session: Some(crypto),
             encrypt: encrypt || self.info.encrypt_data,
             payload_size,
             flags: HeaderFlags::empty(),
+        }
+    }
+
+    /// The first channel, through which the session was set up.
+    fn primary(&self) -> Channel {
+        Channel {
+            client: self.client.clone(),
+            crypto: Arc::clone(&self.crypto),
+        }
+    }
+
+    /// The channel for the next request: the open channels take turns.
+    fn next_channel(&self) -> Channel {
+        let channels = self.shared.channels.read().unwrap_or_else(PoisonError::into_inner);
+        if channels.is_empty() {
+            return self.primary();
+        }
+        let primary = self.primary();
+        let open: Vec<&Channel> = core::iter::once(&primary)
+            .chain(channels.iter())
+            .filter(|c| !c.client.connection.is_closed())
+            .collect();
+        if open.is_empty() {
+            return primary;
+        }
+        let turn = self.shared.next_channel.fetch_add(1, Ordering::Relaxed);
+        open[turn % open.len()].clone()
+    }
+
+    /// Number of open connections of the session (1 without multichannel).
+    pub fn channel_count(&self) -> usize {
+        let channels = self.shared.channels.read().unwrap_or_else(PoisonError::into_inner);
+        usize::from(!self.client.connection.is_closed())
+            + channels.iter().filter(|c| !c.client.connection.is_closed()).count()
+    }
+
+    /// Binds `client`, a new connection to the same server, to this session ([MS-SMB2] 3.2.4.1.7): requests
+    /// then take turns on the session's connections, and the session goes on while one of them is open.
+    /// `client` must have negotiated the same SMB 3.x dialect with the same [`ClientConfig`] (its
+    /// `ClientGuid`), and the server must support multichannel. The session's credentials authenticate the
+    /// binding.
+    pub async fn bind(&self, client: &Client) -> Result<()> {
+        if !self.client.info.supports_multichannel() || !client.info.supports_multichannel() {
+            return Err(Error::InvalidInput(String::from(
+                "the server does not support multichannel",
+            )));
+        }
+        if client.info.dialect != self.client.info.dialect || client.info.client_guid != self.client.info.client_guid {
+            return Err(Error::InvalidInput(String::from(
+                "a channel must negotiate the session's dialect with the same ClientConfig",
+            )));
+        }
+        let Some(keys) = self.info.keys.as_ref() else {
+            return Err(Error::InvalidInput(String::from(
+                "guest and anonymous sessions have no channels",
+            )));
+        };
+        let _gate = self.shared.gate.read().await;
+        let credentials = self
+            .shared
+            .credentials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let setup = SessionSetup::bind(
+            &client.info,
+            &credentials,
+            Arc::new(KdcClient),
+            self.info.session_id,
+            keys.signer.clone(),
+        )?;
+        // The session's key signs the binding requests, which are never encrypted ([MS-SMB2] 3.2.4.1.1).
+        let binding = SessionCrypto {
+            signer: Some(keys.signer.clone()),
+            encryption: None,
+            decryption: None,
+            signing_required: true,
+        };
+        let SessionStep::Bound(signer) = client.run_session_setup(setup, Some(&binding), false).await? else {
+            return Err(Error::protocol("session binding ended without a channel"));
+        };
+        // The channel signs with its own key and encrypts with the session's.
+        let crypto = Arc::new(SessionCrypto {
+            signer: Some(signer),
+            encryption: self.crypto.encryption.clone(),
+            decryption: self.crypto.decryption.clone(),
+            signing_required: self.crypto.signing_required,
+        });
+        client.connection.share_breaks_with(&self.client.connection);
+        client
+            .connection
+            .register_session(self.info.session_id, Arc::clone(&crypto));
+        self.shared
+            .channels
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Channel {
+                client: client.clone(),
+                crypto,
+            });
+        tracing::debug!(session_id = self.info.session_id, "channel added");
+        Ok(())
+    }
+
+    /// Connects to `addr` (one of [`Session::network_interfaces`], say) with the session's configuration and
+    /// binds the new connection to the session (see [`Session::bind`]).
+    pub async fn add_channel(&self, addr: SocketAddr) -> Result<Client> {
+        let client = Client::connect(addr, &self.client.info.server_name, (*self.client.config).clone()).await?;
+        self.bind(&client).await?;
+        Ok(client)
+    }
+
+    /// The server's network interfaces (`FSCTL_QUERY_NETWORK_INTERFACE_INFO`, [MS-SMB2] 3.2.4.20.10), for
+    /// [`Session::add_channel`]. An interface the server reports without a port gets the port of this
+    /// connection (445 if unknown).
+    pub async fn network_interfaces(&self) -> Result<Vec<NetworkInterfaceInfo>> {
+        let ipc = self.tree_connect("IPC$").await?;
+        let max_output = self.client.limits.max_transact.min(65536);
+        let body = RequestBody::Ioctl(IoctlRequest {
+            ctl_code: fsctl::QUERY_NETWORK_INTERFACE_INFO,
+            file_id: FileId::RELATED,
+            input: Vec::new(),
+            max_input_response: 0,
+            max_output_response: max_output,
+            flags: IoctlFlags::IS_FSCTL,
+        });
+        let result = self
+            .send(body, ipc.tree_id(), ipc.is_encrypted(), max_output as usize)
+            .await
+            .and_then(|r| r.check(Command::Ioctl));
+        if let Err(error) = ipc.disconnect().await {
+            tracing::debug!(%error, "IPC$ disconnect failed");
+        }
+        let ResponseBody::Ioctl(body) = result?.body else {
+            return Err(Error::protocol("unexpected IOCTL response"));
+        };
+        let port = self.client.peer.map_or(445, |peer| peer.port());
+        let mut interfaces = NetworkInterfaceInfo::decode_list(&body.output)?;
+        for interface in &mut interfaces {
+            if interface.address.port() == 0 {
+                interface.address.set_port(port);
+            }
+        }
+        Ok(interfaces)
+    }
+
+    /// Forgets the session on each of its connections.
+    fn unregister_everywhere(&self) {
+        self.client.connection.unregister_session(self.info.session_id);
+        for channel in self
+            .shared
+            .channels
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            channel.client.connection.unregister_session(self.info.session_id);
         }
     }
 
@@ -491,9 +672,10 @@ impl Session {
 
     /// Logs the session off.
     pub async fn logoff(self) -> Result<()> {
-        let request = self.request(Cow::Owned(RequestBody::Logoff), 0, false, 0);
-        let result = self.client.connection.send(request).await;
-        self.client.connection.unregister_session(self.info.session_id);
+        let channel = self.next_channel();
+        let request = self.request(&channel.crypto, Cow::Owned(RequestBody::Logoff), 0, false, 0);
+        let result = channel.client.connection.send(request).await;
+        self.unregister_everywhere();
         result?.check(Command::Logoff)?;
         Ok(())
     }

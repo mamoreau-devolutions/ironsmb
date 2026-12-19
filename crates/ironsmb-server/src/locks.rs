@@ -107,6 +107,15 @@ impl LockTable {
         true
     }
 
+    /// Moves the locks of an open to another connection of its session.
+    pub(crate) fn rehome(&self, old: Owner, new: Owner) {
+        for locks in self.files().values_mut() {
+            for lock in locks.iter_mut().filter(|l| l.owner == old) {
+                lock.owner = new;
+            }
+        }
+    }
+
     /// Releases the locks of a closed open, or of every open of a connection when `file` is `None`.
     pub(crate) fn release(&self, connection: u64, file: Option<u64>) {
         let mut released = false;

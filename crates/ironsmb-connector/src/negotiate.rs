@@ -51,6 +51,11 @@ impl ConnectionInfo {
     pub fn supports_leasing(&self) -> bool {
         self.dialect != Dialect::SMB_2_0_2 && self.server_capabilities.contains(Capabilities::LEASING)
     }
+
+    /// `true` when more connections can be bound to a session (SMB 3.x multichannel).
+    pub fn supports_multichannel(&self) -> bool {
+        self.dialect.is_smb3() && self.server_capabilities.contains(Capabilities::MULTI_CHANNEL)
+    }
 }
 
 /// Client side of the NEGOTIATE exchange.
@@ -77,6 +82,9 @@ impl Negotiator {
         }
         if config.encryption != EncryptionMode::Disabled && config.dialects.iter().any(|d| d.is_smb3()) {
             capabilities |= Capabilities::ENCRYPTION;
+        }
+        if config.dialects.iter().any(|d| d.is_smb3()) {
+            capabilities |= Capabilities::MULTI_CHANNEL;
         }
 
         let mut contexts = Vec::new();

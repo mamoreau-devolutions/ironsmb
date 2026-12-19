@@ -108,10 +108,34 @@ struct State {
     closed: Option<String>,
     /// CANCELs of dropped requests, written before the next request.
     cancels: Vec<QueuedCancel>,
-    /// Opens that hold an oplock or a lease.
+}
+
+/// The opens that hold an oplock or a lease, and their break events. The channels of a session share it: a
+/// server may send a break on any of them.
+#[derive(Debug)]
+pub(crate) struct BreakRegistry {
+    state: Mutex<BreakState>,
+    events: broadcast::Sender<Break>,
+}
+
+#[derive(Debug, Default)]
+struct BreakState {
     opens: HashMap<FileId, Weak<OpenRecord>>,
     /// Breaks for opens not registered yet: their CREATE response may still be on its way to its caller.
     early_breaks: VecDeque<(Instant, OplockBreakResponse)>,
+}
+
+impl BreakRegistry {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BreakState::default()),
+            events: broadcast::channel(BREAK_CHANNEL_CAPACITY).0,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BreakState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,7 +152,7 @@ pub(crate) struct Inner {
     reader: Mutex<Option<JoinHandle<()>>>,
     large_mtu: std::sync::atomic::AtomicBool,
     request_timeout: Mutex<Option<Duration>>,
-    breaks: broadcast::Sender<Break>,
+    breaks: Mutex<Arc<BreakRegistry>>,
 }
 
 impl Drop for Inner {
@@ -167,14 +191,12 @@ impl Connection {
                 sessions: HashMap::new(),
                 closed: None,
                 cancels: Vec::new(),
-                opens: HashMap::new(),
-                early_breaks: VecDeque::new(),
             }),
             credits_available: Notify::new(),
             reader: Mutex::new(None),
             large_mtu: std::sync::atomic::AtomicBool::new(false),
             request_timeout: Mutex::new(None),
-            breaks: broadcast::channel(BREAK_CHANNEL_CAPACITY).0,
+            breaks: Mutex::new(Arc::new(BreakRegistry::new())),
         });
         let weak = Arc::downgrade(&inner);
         let task = tokio::spawn(async move {
@@ -218,14 +240,24 @@ impl Connection {
             .unwrap_or_else(PoisonError::into_inner) = timeout;
     }
 
+    fn registry(&self) -> Arc<BreakRegistry> {
+        Arc::clone(&self.inner.breaks.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Makes this connection, a new channel of a session, share the opens and break events of `other`.
+    pub(crate) fn share_breaks_with(&self, other: &Connection) {
+        *self.inner.breaks.lock().unwrap_or_else(PoisonError::into_inner) = other.registry();
+    }
+
     pub(crate) fn subscribe_breaks(&self) -> broadcast::Receiver<Break> {
-        self.inner.breaks.subscribe()
+        self.registry().events.subscribe()
     }
 
     /// Registers an open that holds an oplock or a lease, to process its breaks.
     pub(crate) fn register_open(&self, record: &Arc<OpenRecord>) {
         let early = {
-            let mut state = self.inner.lock_state();
+            let registry = self.registry();
+            let mut state = registry.lock();
             state.opens.retain(|_, open| open.strong_count() > 0);
             state.opens.insert(record.file_id, Arc::downgrade(record));
             std::mem::take(&mut state.early_breaks)
@@ -236,7 +268,7 @@ impl Connection {
     }
 
     pub(crate) fn unregister_open(&self, file_id: FileId) {
-        self.inner.lock_state().opens.remove(&file_id);
+        self.registry().lock().opens.remove(&file_id);
     }
 
     /// Processes a break notification ([MS-SMB2] 3.2.5.19.1, 3.2.5.19.2).
@@ -244,8 +276,8 @@ impl Connection {
         match notice {
             OplockBreakResponse::Oplock(notification) => {
                 let record = self
-                    .inner
-                    .lock_state()
+                    .registry()
+                    .lock()
                     .opens
                     .get(&notification.file_id)
                     .and_then(Weak::upgrade);
@@ -261,7 +293,7 @@ impl Connection {
                     Caching::Oplock(level)
                 });
                 tracing::debug!(file_id = ?notification.file_id, ?old, ?level, "oplock break");
-                let _ = self.inner.breaks.send(Break::Oplock {
+                let _ = self.registry().events.send(Break::Oplock {
                     file_id: notification.file_id,
                     new_level: level,
                 });
@@ -276,8 +308,8 @@ impl Connection {
             }
             OplockBreakResponse::LeaseNotification(notification) => {
                 let records: Vec<Arc<OpenRecord>> = self
-                    .inner
-                    .lock_state()
+                    .registry()
+                    .lock()
                     .opens
                     .values()
                     .filter_map(Weak::upgrade)
@@ -301,7 +333,7 @@ impl Connection {
                     ack_required = notification.ack_required,
                     "lease break"
                 );
-                let _ = self.inner.breaks.send(Break::Lease {
+                let _ = self.registry().events.send(Break::Lease {
                     key: notification.lease_key,
                     current: notification.current_state,
                     new: notification.new_state,
@@ -321,7 +353,8 @@ impl Connection {
     }
 
     fn keep_early_break(&self, notice: OplockBreakResponse) {
-        let mut state = self.inner.lock_state();
+        let registry = self.registry();
+        let mut state = registry.lock();
         let now = Instant::now();
         state
             .early_breaks
@@ -359,6 +392,11 @@ impl Connection {
                 Err(error) => tracing::debug!(%error, "break acknowledgment failed"),
             }
         });
+    }
+
+    /// `true` once the connection is closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.lock_state().closed.is_some()
     }
 
     pub(crate) fn register_session(&self, session_id: u64, crypto: Arc<SessionCrypto>) {

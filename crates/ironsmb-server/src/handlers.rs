@@ -21,6 +21,7 @@ use ironsmb_pdu::fscc::{
     FileFsVolumeInformation, FileInformationClass, FileNotifyInformation, FileRenameInformation, FileTime,
     FsInformationClass, InfoType, OplockLevel, fsctl,
 };
+use ironsmb_pdu::network::{InterfaceCapability, NetworkInterfaceInfo};
 use ironsmb_pdu::oplock::{
     LeaseBreakAck, LeaseContext, LeaseState, OplockBreak, OplockBreakRequest, OplockBreakResponse,
 };
@@ -28,19 +29,20 @@ use ironsmb_pdu::rpc::{self, ShareInfo1};
 use ironsmb_pdu::{
     Capabilities, ChangeNotifyFlags, ChangeNotifyRequest, CipherId, CloseFlags, CloseResponse, Command,
     CompletionFilter, CreateContext, CreateRequest, CreateResponse, CreateResponseFlags, Dialect, FileId,
-    HashAlgorithm, Header, IoctlRequest, IoctlResponse, LockFlags, LockRequest, NegotiateContext, NegotiateRequest,
-    NegotiateResponse, NtStatus, OutputBufferResponse, QueryDirectoryFlags, QueryDirectoryRequest, QueryInfoRequest,
-    ReadRequest, ReadResponse, ResponseBody, SecurityMode, SessionFlags, SessionSetupFlags, SessionSetupRequest,
-    SessionSetupResponse, SetInfoRequest, ShareCapabilities, ShareFlags, ShareType, TreeConnectRequest,
-    TreeConnectResponse, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse, WriteRequest, WriteResponse,
-    find_create_context,
+    HashAlgorithm, Header, HeaderFlags, IoctlRequest, IoctlResponse, LockFlags, LockRequest, NegotiateContext,
+    NegotiateRequest, NegotiateResponse, NtStatus, OutputBufferResponse, QueryDirectoryFlags, QueryDirectoryRequest,
+    QueryInfoRequest, ReadRequest, ReadResponse, ResponseBody, SecurityMode, SessionFlags, SessionSetupFlags,
+    SessionSetupRequest, SessionSetupResponse, SetInfoRequest, ShareCapabilities, ShareFlags, ShareType,
+    TreeConnectRequest, TreeConnectResponse, ValidateNegotiateInfoRequest, ValidateNegotiateInfoResponse, WriteRequest,
+    WriteResponse, find_create_context,
 };
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::auth::{Acceptor, AuthStep};
 use crate::config::Share;
 use crate::connection::{
-    Connection, Fail, HandlerResult, Negotiated, Open, PendingLock, PendingNotify, Reply, Search, Session, TreeConnect,
+    Binding, Connection, Fail, HandlerResult, Negotiated, Open, PendingLock, PendingNotify, Reply, Search, Session,
+    TreeConnect,
 };
 use crate::durable::{DurableInfo, DurableTable, Parked, next_file_id};
 use crate::fs::{self as sfs, Attributes, CLUSTER_SIZE, status_from_io};
@@ -115,6 +117,9 @@ impl Connection {
         }
         if config.leasing && dialect >= Dialect::SMB_2_1 {
             capabilities |= Capabilities::LEASING;
+        }
+        if config.multichannel && dialect.is_smb3() {
+            capabilities |= Capabilities::MULTI_CHANNEL;
         }
         if config.shares.iter().any(Share::is_dfs) {
             capabilities |= Capabilities::DFS;
@@ -212,8 +217,9 @@ impl Connection {
         let dialect = negotiated.dialect;
         let cipher = negotiated.cipher;
         let signing = negotiated.signing;
+        let client_guid = negotiated.client_guid;
         if request.flags.contains(SessionSetupFlags::BINDING) {
-            return Err(NtStatus::REQUEST_NOT_ACCEPTED.into());
+            return self.bind_session(raw, header, request);
         }
 
         let session_id = if header.session_id == 0 {
@@ -235,11 +241,19 @@ impl Connection {
                     next_tree_id: 1,
                     opens: HashMap::new(),
                     expires_at: None,
+                    channels: HashMap::from([(self.id, None)]),
+                    dialect,
+                    client_guid,
                 },
             );
             id
         } else {
-            match self.sessions.get_mut(&header.session_id) {
+            let connection = self.id;
+            let session = self
+                .sessions
+                .get_mut(&header.session_id)
+                .filter(|s| s.channels.contains_key(&connection));
+            match session {
                 Some(session) if session.acceptor.is_some() => header.session_id,
                 // [MS-SMB2] 3.3.5.5.2: reauthentication of an established (or expired) session; the session
                 // keeps its keys.
@@ -349,27 +363,147 @@ impl Connection {
         Ok(reply)
     }
 
+    /// Binds an established session to this connection, a new channel ([MS-SMB2] 3.3.5.5). The session's key
+    /// signs the requests and the intermediate responses; the channel's own key, derived from this
+    /// authentication of the same user, signs the final response and what follows on this connection.
+    fn bind_session(&mut self, raw: &[u8], header: &Header, request: &SessionSetupRequest) -> HandlerResult {
+        let negotiated = self.negotiated()?;
+        let (dialect, client_guid, signing) = (negotiated.dialect, negotiated.client_guid, negotiated.signing);
+        if !dialect.is_smb3() || !self.config.multichannel {
+            return Err(NtStatus::REQUEST_NOT_ACCEPTED.into());
+        }
+        let session_id = header.session_id;
+        let connection = self.id;
+        let session = self.sessions.get(&session_id).ok_or(NtStatus::USER_SESSION_DELETED)?;
+        if session.dialect != dialect || !header.flags.contains(HeaderFlags::SIGNED) {
+            return Err(NtStatus::INVALID_PARAMETER.into());
+        }
+        if session.client_guid != client_guid {
+            return Err(NtStatus::USER_SESSION_DELETED.into());
+        }
+        if !session.is_valid() || session.channels.contains_key(&connection) {
+            return Err(NtStatus::REQUEST_NOT_ACCEPTED.into());
+        }
+        if session.is_expired() {
+            return Err(NtStatus::NETWORK_SESSION_EXPIRED.into());
+        }
+        let session_signer = session
+            .keys
+            .as_ref()
+            .map(|keys| keys.signer.clone())
+            .ok_or(NtStatus::REQUEST_NOT_ACCEPTED)?;
+        if !session_signer.verify(raw) {
+            warn!(session_id, "bad signature on a session binding");
+            return Err(NtStatus::ACCESS_DENIED.into());
+        }
+        let user = session.user.clone();
+        let binding = match self.bindings.entry(session_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let acceptor = Acceptor::new(&self.config).map_err(|e| {
+                    debug!(%e, "failed to create the security context");
+                    NtStatus::INSUFFICIENT_RESOURCES
+                })?;
+                entry.insert(Binding {
+                    acceptor,
+                    preauth: self.preauth.clone(),
+                })
+            }
+        };
+        if dialect == Dialect::SMB_3_1_1 {
+            binding.preauth.update(raw);
+        }
+        let mut reply = match binding.acceptor.step(&request.security_buffer) {
+            Ok(AuthStep::Continue(token)) => {
+                let mut reply = Reply::with_status(
+                    NtStatus::MORE_PROCESSING_REQUIRED,
+                    ResponseBody::SessionSetup(SessionSetupResponse {
+                        session_flags: SessionFlags::empty(),
+                        security_buffer: token,
+                    }),
+                );
+                reply.signer = Some(session_signer);
+                reply
+            }
+            Ok(AuthStep::Done {
+                token,
+                user: bound_user,
+                session_key,
+            }) => {
+                let binding = self.bindings.remove(&session_id).ok_or(NtStatus::INVALID_PARAMETER)?;
+                if !bound_user.eq_ignore_ascii_case(&user) {
+                    debug!(bound_user, user, "session binding by another user");
+                    return Err(NtStatus::NOT_SUPPORTED.into());
+                }
+                let preauth = (dialect == Dialect::SMB_3_1_1).then_some(&binding.preauth);
+                let signer = SessionKeys::derive(dialect, &session_key, preauth, None, signing).signer;
+                let session = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .ok_or(NtStatus::USER_SESSION_DELETED)?;
+                session.channels.insert(connection, Some(signer.clone()));
+                info!(
+                    user,
+                    session_id,
+                    channels = session.channels.len(),
+                    "session bound to a new channel"
+                );
+                let mut reply = Reply::ok(ResponseBody::SessionSetup(SessionSetupResponse {
+                    session_flags: SessionFlags::empty(),
+                    security_buffer: token,
+                }));
+                reply.signer = Some(signer);
+                reply
+            }
+            Err(error) => {
+                debug!(%error, "session binding failed");
+                self.bindings.remove(&session_id);
+                return Err(NtStatus::LOGON_FAILURE.into());
+            }
+        };
+        reply.session_id = Some(session_id);
+        Ok(reply)
+    }
+
+    /// FSCTL_QUERY_NETWORK_INTERFACE_INFO ([MS-SMB2] 3.3.5.15.11): the address the client reached.
+    fn network_interfaces(&self, request: &IoctlRequest) -> HandlerResult {
+        if !self.negotiated()?.dialect.is_smb3() || !self.config.multichannel {
+            return Err(NtStatus::INVALID_DEVICE_REQUEST.into());
+        }
+        let address = self.local_addr.ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
+        let output = NetworkInterfaceInfo::encode_list(&[NetworkInterfaceInfo {
+            if_index: 1,
+            capability: InterfaceCapability::RSS_CAPABLE,
+            link_speed: 10_000_000_000,
+            address,
+        }]);
+        if output.len() > request.max_output_response as usize {
+            return Err(NtStatus::BUFFER_TOO_SMALL.into());
+        }
+        Ok(Reply::ok(ResponseBody::Ioctl(IoctlResponse {
+            ctl_code: request.ctl_code,
+            file_id: request.file_id,
+            input: Vec::new(),
+            output,
+        })))
+    }
+
     /// Removes a session after a failed (re)authentication, closing its opens ([MS-SMB2] 3.3.5.5.3).
     fn remove_session(&mut self, session_id: u64) {
         if let Some(mut session) = self.sessions.remove(&session_id) {
             for (id, open) in session.opens.drain() {
-                finish_open(&self.locks, &self.changes, &self.oplocks, self.id, id, open);
+                finish_open(&self.locks, &self.changes, &self.oplocks, id, open);
             }
         }
     }
 
     pub(crate) fn logoff(&mut self, session_id: u64) -> HandlerResult {
-        let (locks, changes, oplocks, connection) = (
-            Arc::clone(&self.locks),
-            self.changes.clone(),
-            Arc::clone(&self.oplocks),
-            self.id,
-        );
+        let (locks, changes, oplocks) = (Arc::clone(&self.locks), self.changes.clone(), Arc::clone(&self.oplocks));
         let session = self.session(session_id)?;
         let opens: Vec<u64> = session.opens.keys().copied().collect();
         for id in opens {
             if let Some(open) = session.opens.remove(&id) {
-                finish_open(&locks, &changes, &oplocks, connection, id, open);
+                finish_open(&locks, &changes, &oplocks, id, open);
             }
         }
         self.logged_off.push(session_id);
@@ -447,12 +581,7 @@ impl Connection {
     }
 
     pub(crate) fn tree_disconnect(&mut self, session_id: u64, tree_id: u32) -> HandlerResult {
-        let (locks, changes, oplocks, connection) = (
-            Arc::clone(&self.locks),
-            self.changes.clone(),
-            Arc::clone(&self.oplocks),
-            self.id,
-        );
+        let (locks, changes, oplocks) = (Arc::clone(&self.locks), self.changes.clone(), Arc::clone(&self.oplocks));
         let session = self.session(session_id)?;
         session.trees.remove(&tree_id).ok_or(NtStatus::NETWORK_NAME_DELETED)?;
         let opens: Vec<u64> = session
@@ -463,7 +592,7 @@ impl Connection {
             .collect();
         for id in opens {
             if let Some(open) = session.opens.remove(&id) {
-                finish_open(&locks, &changes, &oplocks, connection, id, open);
+                finish_open(&locks, &changes, &oplocks, id, open);
             }
         }
         Ok(Reply::ok(ResponseBody::TreeDisconnect))
@@ -710,12 +839,14 @@ impl Connection {
             client_guid,
             lease_key: lease.map(|lease| lease.key),
         });
+        let owner = self.id;
         self.session(session_id)?.opens.insert(
             id,
             Open {
                 tree_id,
                 persistent: id,
                 durable,
+                owner,
                 path,
                 relative,
                 file,
@@ -854,14 +985,7 @@ impl Connection {
         let granted = self.oplocks.reattach(&open.path, owner, open_info, lease_v2);
         let (Ok(metadata), Some((oplock_level, lease))) = (metadata, granted) else {
             let path = open.path.clone();
-            finish_open(
-                &self.locks,
-                &self.changes,
-                &self.oplocks,
-                owner.connection,
-                owner.file,
-                open,
-            );
+            finish_open(&self.locks, &self.changes, &self.oplocks, owner.file, open);
             debug!(path = %path.display(), "durable open vanished");
             return Err(NtStatus::OBJECT_NAME_NOT_FOUND.into());
         };
@@ -888,6 +1012,7 @@ impl Connection {
         let attributes = Attributes::from_metadata(&metadata, &open.relative);
         info.client_guid = client_guid;
         open.tree_id = tree_id;
+        open.owner = self.id;
         open.durable = Some(info);
         self.session(session_id)?.opens.insert(id, open);
         let mut reply = Reply::ok(ResponseBody::Create(CreateResponse {
@@ -938,10 +1063,10 @@ impl Connection {
     ) -> HandlerResult {
         match *request {
             OplockBreakRequest::Oplock(ack) => {
-                let connection = self.id;
-                let path = self.open(session_id, tree_id, ack.file_id)?.path.clone();
+                let open = self.open(session_id, tree_id, ack.file_id)?;
+                let path = open.path.clone();
                 let owner = Owner {
-                    connection,
+                    connection: open.owner,
                     file: ack.file_id.volatile,
                 };
                 let level = self.oplocks.acknowledge_oplock(&path, owner, ack.oplock_level)?;
@@ -990,12 +1115,14 @@ impl Connection {
             persistent: id,
             volatile: id,
         };
+        let owner = self.id;
         self.session(session_id)?.opens.insert(
             id,
             Open {
                 tree_id,
                 persistent: id,
                 durable: None,
+                owner,
                 path: std::path::PathBuf::new(),
                 relative: request.name.clone(),
                 file: None,
@@ -1050,14 +1177,7 @@ impl Connection {
                 };
             }
         }
-        finish_open(
-            &self.locks,
-            &self.changes,
-            &self.oplocks,
-            self.id,
-            file_id.volatile,
-            open,
-        );
+        finish_open(&self.locks, &self.changes, &self.oplocks, file_id.volatile, open);
         Ok(Reply::ok(ResponseBody::Close(response)))
     }
 
@@ -1070,7 +1190,7 @@ impl Connection {
     }
 
     pub(crate) fn read(&mut self, session_id: u64, tree_id: u32, request: &ReadRequest) -> HandlerResult {
-        let (locks, connection) = (Arc::clone(&self.locks), self.id);
+        let locks = Arc::clone(&self.locks);
         let max_io = self.negotiated()?.max_io;
         if request.length > max_io {
             return Err(NtStatus::INVALID_PARAMETER.into());
@@ -1098,7 +1218,7 @@ impl Connection {
             ));
         }
         let owner = Owner {
-            connection,
+            connection: open.owner,
             file: request.file_id.volatile,
         };
         if locks.conflicts(&open.path, owner, request.offset, u64::from(request.length), false) {
@@ -1128,12 +1248,7 @@ impl Connection {
     }
 
     pub(crate) fn write(&mut self, session_id: u64, tree_id: u32, request: &WriteRequest) -> HandlerResult {
-        let (locks, changes, oplocks, connection) = (
-            Arc::clone(&self.locks),
-            self.changes.clone(),
-            Arc::clone(&self.oplocks),
-            self.id,
-        );
+        let (locks, changes, oplocks) = (Arc::clone(&self.locks), self.changes.clone(), Arc::clone(&self.oplocks));
         let durable = Arc::clone(&self.durable);
         let max_io = self.negotiated()?.max_io;
         if request.data.len() > max_io as usize {
@@ -1160,7 +1275,7 @@ impl Connection {
             request.offset
         };
         let owner = Owner {
-            connection,
+            connection: open.owner,
             file: request.file_id.volatile,
         };
         if locks.conflicts(&open.path, owner, offset, request.data.len() as u64, true) {
@@ -1193,7 +1308,7 @@ impl Connection {
         }
         let path = open.path.clone();
         let owner = Owner {
-            connection: self.id,
+            connection: open.owner,
             file: file_id.volatile,
         };
         let first = request.locks.first().ok_or(NtStatus::INVALID_PARAMETER)?;
@@ -1239,6 +1354,7 @@ impl Connection {
         let (request, reply) = self.go_async(header, Command::Lock, file_id, encrypted);
         self.pending_locks.push(PendingLock {
             request,
+            owner,
             path,
             range: ranges[0],
         });
@@ -1255,6 +1371,7 @@ impl Connection {
         request: &ChangeNotifyRequest,
     ) -> HandlerResult {
         let in_compound = self.in_compound;
+        let seq = self.changes.seq();
         let open = self.open(header.session_id, header.tree_id, request.file_id)?;
         if !open.is_dir || open.pipe.is_some() {
             return Err(NtStatus::INVALID_PARAMETER.into());
@@ -1265,7 +1382,7 @@ impl Connection {
         let recursive = request.flags.contains(ChangeNotifyFlags::WATCH_TREE);
         let watch = open
             .watch
-            .get_or_insert_with(|| Watch::new(open.path.clone(), recursive, request.completion_filter));
+            .get_or_insert_with(|| Watch::new(open.path.clone(), recursive, request.completion_filter).since(seq));
         watch.recursive = recursive;
         watch.filter = request.completion_filter;
         if watch.has_news() {
@@ -1377,6 +1494,7 @@ impl Connection {
                 })))
             }
             fsctl::DFS_GET_REFERRALS => self.dfs_referral(request),
+            fsctl::QUERY_NETWORK_INTERFACE_INFO => self.network_interfaces(request),
             fsctl::PIPE_TRANSCEIVE => {
                 let open = self.open(session_id, tree_id, request.file_id)?;
                 let pipe = open.pipe.as_mut().ok_or(NtStatus::INVALID_DEVICE_REQUEST)?;
@@ -1619,7 +1737,7 @@ impl Connection {
         let class = FileInformationClass(request.file_info_class);
         let mut cursor = ReadCursor::new(&request.buffer);
         let changes = self.changes.clone();
-        let (oplocks, connection) = (Arc::clone(&self.oplocks), self.id);
+        let oplocks = Arc::clone(&self.oplocks);
         let (durable, locks) = (Arc::clone(&self.durable), Arc::clone(&self.locks));
         {
             let open = self.open(session_id, tree_id, request.file_id)?;
@@ -1647,7 +1765,7 @@ impl Connection {
                     if class == FileInformationClass::END_OF_FILE {
                         file.set_len(size).map_err(|e| status_from_io(&e))?;
                         let owner = Owner {
-                            connection,
+                            connection: open.owner,
                             file: request.file_id.volatile,
                         };
                         oplocks.break_for_write(&open.path, owner);
@@ -1858,14 +1976,7 @@ pub(crate) fn close_lost_durable(
 ) {
     for parked in durable.take_where(|p| p.open.path == path && !oplocks.durable_qualifies(path, p.owner)) {
         debug!(path = %path.display(), "durable open lost its caching");
-        finish_open(
-            locks,
-            changes,
-            oplocks,
-            parked.owner.connection,
-            parked.owner.file,
-            parked.open,
-        );
+        finish_open(locks, changes, oplocks, parked.owner.file, parked.open);
     }
 }
 
@@ -1885,16 +1996,15 @@ enum DurableRequest {
 }
 
 /// Releases the locks of an open, closes it and deletes the file when asked to.
-pub(crate) fn finish_open(
-    locks: &LockTable,
-    changes: &ChangeHub,
-    oplocks: &OplockTable,
-    connection: u64,
-    id: u64,
-    open: Open,
-) {
-    locks.release(connection, Some(id));
-    oplocks.close(&open.path, Owner { connection, file: id });
+pub(crate) fn finish_open(locks: &LockTable, changes: &ChangeHub, oplocks: &OplockTable, id: u64, open: Open) {
+    locks.release(open.owner, Some(id));
+    oplocks.close(
+        &open.path,
+        Owner {
+            connection: open.owner,
+            file: id,
+        },
+    );
     let Open {
         path,
         file,

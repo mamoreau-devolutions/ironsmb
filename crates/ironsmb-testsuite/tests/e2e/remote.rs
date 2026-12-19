@@ -410,3 +410,47 @@ async fn remote_durable_handles() {
     }
     setup.remove_directory(&dir).await.expect("rmdir");
 }
+
+#[tokio::test]
+async fn remote_multichannel() {
+    let Some(target) = target() else { return };
+    let config = ClientConfig::default().with_dialect_range(Dialect::SMB_3_0, Dialect::SMB_3_1_1);
+    let client = match Client::connect(target.address.as_str(), &target.host, config).await {
+        Ok(client) => client,
+        Err(error) if error.status() == Some(NtStatus::NOT_SUPPORTED) => return,
+        Err(error) => panic!("connect: {error}"),
+    };
+    if !client.connection_info().supports_multichannel() {
+        assert!(!all_dialects_required(), "the server does not offer multichannel");
+        return;
+    }
+    let session = client
+        .authenticate(&credentials_for(&target.user, &target.password))
+        .await
+        .expect("authenticate");
+    let interfaces = session.network_interfaces().await.expect("network interfaces");
+    assert!(!interfaces.is_empty(), "no network interface");
+
+    // The interfaces may not be reachable from here (a container's): bind through the address used so far.
+    let address = tokio::net::lookup_host(target.address.as_str())
+        .await
+        .expect("resolve")
+        .next()
+        .expect("an address");
+    session.add_channel(address).await.expect("add a channel");
+    session.add_channel(address).await.expect("add a channel");
+    assert_eq!(session.channel_count(), 3);
+
+    let tree = session.tree_connect(&target.share).await.expect("tree connect");
+    let dir = unique_dir("multichannel");
+    tree.create_directory(&dir).await.expect("mkdir");
+    for i in 0..6u8 {
+        let path = format!(r"{dir}\file{i}.bin");
+        let data = pattern(150_000 + usize::from(i), i);
+        tree.write_file(&path, &data).await.expect("write");
+        assert!(tree.read_file(&path).await.expect("read") == data, "{path}");
+        tree.remove_file(&path).await.expect("remove");
+    }
+    tree.remove_directory(&dir).await.expect("rmdir");
+    session.logoff().await.expect("logoff");
+}

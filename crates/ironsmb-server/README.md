@@ -27,6 +27,10 @@ implements the commands a file client needs.
   the connection breaks they wait `ServerConfig::durable_handle_timeout` for a reconnection by the same user
   (and, with a lease, the same client), and a break that leaves them without that caching closes them. Their
   byte-range locks are released with the connection, and replayed CREATEs are not detected.
+- Multichannel (SMB 3.x, `ServerConfig::multichannel`): sessions are shared by the connections, a binding
+  SESSION_SETUP adds a channel with its own signing key, and `FSCTL_QUERY_NETWORK_INTERFACE_INFO` reports the
+  address the client connected to. When a channel goes, another channel of the session takes over its opens,
+  locks, oplocks and leases.
 - No persistent handles or security descriptors.
 
 [MS-FSA]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/

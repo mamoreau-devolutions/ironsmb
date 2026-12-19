@@ -2,7 +2,7 @@
 //! broadcast to the connections, which report them to the directory handles that watch them.
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ironsmb_pdu::CompletionFilter;
 use ironsmb_pdu::fscc::{FileAction, FileNotifyInformation};
@@ -19,26 +19,46 @@ const HUB_CAPACITY: usize = 4096;
 pub(crate) struct Change {
     pub(crate) entries: Vec<(PathBuf, FileAction)>,
     pub(crate) filter: CompletionFilter,
+    /// Increases with each change: every connection receives every change, and a watch records each once.
+    pub(crate) seq: u64,
 }
 
 /// Sends changes to every connection.
 #[derive(Debug, Clone)]
-pub(crate) struct ChangeHub(broadcast::Sender<Arc<Change>>);
+pub(crate) struct ChangeHub {
+    sender: broadcast::Sender<Arc<Change>>,
+    seq: Arc<Mutex<u64>>,
+}
 
 impl Default for ChangeHub {
     fn default() -> Self {
-        Self(broadcast::channel(HUB_CAPACITY).0)
+        Self {
+            sender: broadcast::channel(HUB_CAPACITY).0,
+            seq: Arc::new(Mutex::new(0)),
+        }
     }
 }
 
 impl ChangeHub {
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<Change>> {
-        self.0.subscribe()
+        self.sender.subscribe()
     }
 
     pub(crate) fn send(&self, filter: CompletionFilter, entries: Vec<(PathBuf, FileAction)>) {
         // No receiver means no connection: nobody watches.
-        let _ = self.0.send(Arc::new(Change { entries, filter }));
+        // Numbered and sent in one step, so that changes arrive in order.
+        let mut seq = self.seq.lock().unwrap_or_else(PoisonError::into_inner);
+        *seq += 1;
+        let _ = self.sender.send(Arc::new(Change {
+            entries,
+            filter,
+            seq: *seq,
+        }));
+    }
+
+    /// Number of the last change sent.
+    pub(crate) fn seq(&self) -> u64 {
+        *self.seq.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn one(&self, path: &Path, action: FileAction, filter: CompletionFilter) {
@@ -54,6 +74,8 @@ pub(crate) struct Watch {
     pub(crate) filter: CompletionFilter,
     pub(crate) buffered: Vec<FileNotifyInformation>,
     pub(crate) overflow: bool,
+    /// The last change recorded (or sent before the watch began).
+    seq: u64,
 }
 
 /// Lowercase components, to compare paths as Windows does.
@@ -68,6 +90,12 @@ fn folded(path: &Path) -> Vec<String> {
 }
 
 impl Watch {
+    /// A watch that ignores the changes up to `seq` ([`ChangeHub::seq`] when it begins).
+    pub(crate) fn since(mut self, seq: u64) -> Self {
+        self.seq = seq;
+        self
+    }
+
     pub(crate) fn new(directory: PathBuf, recursive: bool, filter: CompletionFilter) -> Self {
         Self {
             directory,
@@ -75,6 +103,7 @@ impl Watch {
             filter,
             buffered: Vec::new(),
             overflow: false,
+            seq: 0,
         }
     }
 
@@ -100,6 +129,10 @@ impl Watch {
 
     /// Buffers what the watch covers of `change`; returns `true` when something was buffered.
     pub(crate) fn record(&mut self, change: &Change) -> bool {
+        if change.seq <= self.seq {
+            return false;
+        }
+        self.seq = change.seq;
         if !change.filter.intersects(self.filter) {
             return false;
         }
@@ -139,10 +172,23 @@ mod tests {
     use super::*;
 
     fn change(path: &str, action: FileAction) -> Change {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Change {
             entries: vec![(PathBuf::from(path), action)],
             filter: CompletionFilter::FILE_NAME,
+            seq: SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    #[test]
+    fn records_each_change_once() {
+        let mut watch = Watch::new(PathBuf::from("/d"), false, CompletionFilter::FILE_NAME);
+        let first = change("/d/a", FileAction::ADDED);
+        assert!(watch.record(&first));
+        assert!(!watch.record(&first), "another connection already recorded it");
+        let mut late = Watch::new(PathBuf::from("/d"), false, CompletionFilter::FILE_NAME).since(first.seq);
+        assert!(!late.record(&first), "sent before the watch began");
+        assert!(late.record(&change("/d/b", FileAction::ADDED)));
     }
 
     #[test]

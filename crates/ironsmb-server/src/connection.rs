@@ -4,17 +4,19 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, SigningAlgorithm, transform_session_id};
+use ironsmb_crypto::{Cipher, PreauthHash, SessionKeys, Signer, SigningAlgorithm, transform_session_id};
 use ironsmb_pdu::fscc::{AccessMask, DirectoryEntry};
 use ironsmb_pdu::oplock::OplockBreakResponse;
 use ironsmb_pdu::{
     Capabilities, Command, CreateRequest, Dialect, ErrorResponse, FLAGS_OFFSET, FileId, FrameKind, Header, HeaderFlags,
-    Message, NtStatus, OutputBufferResponse, RequestBody, ResponseBody, SecurityMode, UNSOLICITED_MESSAGE_ID,
-    chain_compound, split_compound, transport_frame, transport_frame_len,
+    Message, NtStatus, OutputBufferResponse, RequestBody, ResponseBody, SecurityMode, SessionSetupFlags,
+    UNSOLICITED_MESSAGE_ID, chain_compound, split_compound, transport_frame, transport_frame_len,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -67,6 +69,8 @@ pub(crate) struct Reply {
     pub(crate) tree_id: Option<u32>,
     /// Forces signing of the response (final SESSION_SETUP response).
     pub(crate) force_sign: bool,
+    /// Signs the response with this key rather than the session's (session binding).
+    pub(crate) signer: Option<Signer>,
     /// File created by the request, for related compound requests.
     pub(crate) file_id: Option<FileId>,
     /// Makes the reply an interim response with this `AsyncId`; the final response comes later.
@@ -85,6 +89,7 @@ impl Reply {
             session_id: None,
             tree_id: None,
             force_sign: false,
+            signer: None,
             file_id: None,
             async_id: None,
         }
@@ -108,6 +113,7 @@ pub(crate) struct AsyncRequest {
 /// A LOCK request waiting for its range.
 pub(crate) struct PendingLock {
     pub(crate) request: AsyncRequest,
+    pub(crate) owner: Owner,
     pub(crate) path: PathBuf,
     pub(crate) range: Range,
 }
@@ -154,6 +160,12 @@ pub(crate) struct Session {
     pub(crate) opens: HashMap<u64, Open>,
     /// When the session expires (see [`ServerConfig::session_lifetime`]).
     pub(crate) expires_at: Option<Instant>,
+    /// The connections bound to the session ([MS-SMB2] 3.3.1.14), with the key that signs its messages on
+    /// each: `None` for the connection that set the session up, which uses the session's key.
+    pub(crate) channels: HashMap<u64, Option<Signer>>,
+    /// Dialect and `ClientGuid` of the connection that set the session up, which bindings must match.
+    pub(crate) dialect: Dialect,
+    pub(crate) client_guid: [u8; 16],
 }
 
 impl Session {
@@ -169,6 +181,53 @@ impl Session {
     pub(crate) fn is_expired(&self) -> bool {
         self.expires_at.is_some_and(|t| Instant::now() >= t)
     }
+
+    /// The key that signs the session's messages on `connection`; the session's own key when the connection
+    /// is no channel yet (a binding in progress).
+    pub(crate) fn signer(&self, connection: u64) -> Option<&Signer> {
+        match self.channels.get(&connection) {
+            Some(Some(signer)) => Some(signer),
+            _ => self.keys.as_ref().map(|keys| &keys.signer),
+        }
+    }
+}
+
+/// The sessions of every connection: a session belongs to all the connections bound to it.
+pub(crate) struct SessionTable {
+    sessions: Mutex<HashMap<u64, Session>>,
+    next_id: AtomicU64,
+}
+
+impl Default for SessionTable {
+    fn default() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0x0000_0400_0000_0001),
+        }
+    }
+}
+
+impl SessionTable {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, Session>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A session binding in progress on a connection ([MS-SMB2] 3.3.5.5: `Connection.PreauthSessionTable`).
+pub(crate) struct Binding {
+    pub(crate) acceptor: Acceptor,
+    pub(crate) preauth: PreauthHash,
+}
+
+/// State shared by the connections of a server.
+#[derive(Clone)]
+pub(crate) struct Shared {
+    pub(crate) config: Arc<ServerConfig>,
+    pub(crate) locks: Arc<LockTable>,
+    pub(crate) changes: ChangeHub,
+    pub(crate) oplocks: Arc<OplockTable>,
+    pub(crate) durable: Arc<DurableTable>,
+    pub(crate) sessions: Arc<SessionTable>,
 }
 
 pub(crate) struct TreeConnect {
@@ -184,6 +243,9 @@ pub(crate) struct Open {
     pub(crate) persistent: u64,
     /// Set when the open is durable.
     pub(crate) durable: Option<DurableInfo>,
+    /// The connection that holds the open's locks and oplock or lease; another channel of the session takes
+    /// them over when it goes.
+    pub(crate) owner: u64,
     pub(crate) path: PathBuf,
     /// Path relative to the share root, `\`-separated, empty for the root.
     pub(crate) relative: String,
@@ -217,8 +279,8 @@ struct CompoundState {
 
 struct Outgoing {
     bytes: Vec<u8>,
-    /// Session whose key signs the response.
-    sign: Option<u64>,
+    /// The key that signs the response.
+    sign: Option<Signer>,
 }
 
 pub(crate) struct Connection {
@@ -226,8 +288,14 @@ pub(crate) struct Connection {
     pub(crate) negotiated: Option<Negotiated>,
     /// Connection preauthentication hash (3.1.1).
     pub(crate) preauth: PreauthHash,
+    /// Every session of the server while the connection handles something (see
+    /// [`Connection::with_sessions`]); empty otherwise.
     pub(crate) sessions: HashMap<u64, Session>,
-    next_session_id: u64,
+    shared_sessions: Arc<SessionTable>,
+    /// Session bindings in progress, by `SessionId`.
+    pub(crate) bindings: HashMap<u64, Binding>,
+    /// Local address of the connection, reported as the server's network interface.
+    pub(crate) local_addr: Option<SocketAddr>,
     credits: u32,
     /// Sessions logged off by the current frame, removed once its responses are sealed.
     pub(crate) logged_off: Vec<u64>,
@@ -245,19 +313,13 @@ pub(crate) struct Connection {
     pub(crate) in_compound: bool,
 }
 
-pub(crate) async fn serve(
-    stream: TcpStream,
-    config: Arc<ServerConfig>,
-    locks: Arc<LockTable>,
-    changes: ChangeHub,
-    oplocks: Arc<OplockTable>,
-    durable: Arc<DurableTable>,
-    id: u64,
-) -> io::Result<()> {
-    let notices = oplocks.add_connection(id);
-    let mut connection = Connection::new(config, Arc::clone(&locks), changes, oplocks, durable, id);
+pub(crate) async fn serve(stream: TcpStream, shared: Shared, id: u64) -> io::Result<()> {
+    let notices = shared.oplocks.add_connection(id);
+    let locks = Arc::clone(&shared.locks);
+    let mut connection = Connection::new(shared, id);
+    connection.local_addr = stream.local_addr().ok();
     let result = run(stream, &mut connection, &locks, notices).await;
-    connection.disconnect();
+    connection.with_sessions(Connection::disconnect);
     result
 }
 
@@ -291,7 +353,7 @@ async fn run(
         tokio::pin!(oplocks_changed);
         oplocks_changed.as_mut().enable();
 
-        let responses = match connection.complete_pending() {
+        let responses = match connection.with_sessions(Connection::complete_pending) {
             Ok(frames) => frames,
             Err(Disconnect(reason)) => {
                 debug!(reason, "closing connection");
@@ -308,7 +370,7 @@ async fn run(
                 let Some(frame) = frame.transpose()?.flatten() else {
                     return Ok(());
                 };
-                match connection.handle_frame(&frame) {
+                match connection.with_sessions(|c| c.handle_frame(&frame)) {
                     Ok(Some(response)) => write_response(&mut writer, &response).await?,
                     Ok(None) => {}
                     Err(Disconnect(reason)) => {
@@ -322,7 +384,7 @@ async fn run(
             () = sleep_until_or_never(create_deadline) => {}
             notice = notices.recv() => {
                 if let Some(notice) = notice {
-                    match connection.encode_notice(&notice) {
+                    match connection.with_sessions(|c| c.encode_notice(&notice)) {
                         Ok(Some(frame)) => write_response(&mut writer, &frame).await?,
                         Ok(None) => {}
                         Err(Disconnect(reason)) => {
@@ -333,8 +395,8 @@ async fn run(
                 }
             }
             change = changes.recv() => match change {
-                Ok(change) => connection.record_change(&change),
-                Err(broadcast::error::RecvError::Lagged(_)) => connection.lose_changes(),
+                Ok(change) => connection.with_sessions(|c| c.record_change(&change)),
+                Err(broadcast::error::RecvError::Lagged(_)) => connection.with_sessions(Connection::lose_changes),
                 Err(broadcast::error::RecvError::Closed) => {}
             },
         }
@@ -375,19 +437,23 @@ async fn read_frame(stream: &mut OwnedReadHalf) -> io::Result<Option<Vec<u8>>> {
 }
 
 impl Connection {
-    fn new(
-        config: Arc<ServerConfig>,
-        locks: Arc<LockTable>,
-        changes: ChangeHub,
-        oplocks: Arc<OplockTable>,
-        durable: Arc<DurableTable>,
-        id: u64,
-    ) -> Self {
+    fn new(shared: Shared, id: u64) -> Self {
+        let Shared {
+            config,
+            locks,
+            changes,
+            oplocks,
+            durable,
+            sessions,
+        } = shared;
         Self {
             id,
             locks,
             oplocks,
             durable,
+            shared_sessions: sessions,
+            bindings: HashMap::new(),
+            local_addr: None,
             pending_creates: Vec::new(),
             pending_locks: Vec::new(),
             changes,
@@ -398,10 +464,34 @@ impl Connection {
             negotiated: None,
             preauth: PreauthHash::default(),
             sessions: HashMap::new(),
-            next_session_id: 0x0000_0400_0000_0001,
             credits: 1,
             logged_off: Vec::new(),
         }
+    }
+
+    /// Runs `f` with every session of the server in [`Connection::sessions`]: the connections handle their
+    /// requests one at a time, and see each other's changes to the sessions they share.
+    pub(crate) fn with_sessions<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let table = Arc::clone(&self.shared_sessions);
+        let mut sessions = table.lock();
+        core::mem::swap(&mut self.sessions, &mut *sessions);
+        let result = f(self);
+        core::mem::swap(&mut self.sessions, &mut *sessions);
+        result
+    }
+
+    /// A session this connection is a channel of.
+    pub(crate) fn channel_session(&self, session_id: u64) -> Option<&Session> {
+        self.sessions
+            .get(&session_id)
+            .filter(|session| session.channels.contains_key(&self.id))
+    }
+
+    pub(crate) fn channel_session_mut(&mut self, session_id: u64) -> Option<&mut Session> {
+        let id = self.id;
+        self.sessions
+            .get_mut(&session_id)
+            .filter(|session| session.channels.contains_key(&id))
     }
 
     pub(crate) fn negotiated(&self) -> Result<&Negotiated, Fail> {
@@ -443,8 +533,7 @@ impl Connection {
     }
 
     fn open_exists(&self, request: &AsyncRequest) -> bool {
-        self.sessions
-            .get(&request.session_id)
+        self.channel_session(request.session_id)
             .and_then(|s| s.opens.get(&request.file_id.volatile))
             .is_some()
     }
@@ -498,7 +587,7 @@ impl Connection {
     /// An oplock or lease break notification ([MS-SMB2] 3.3.4.6, 3.3.4.7): not signed, encrypted when the open
     /// needs it.
     fn encode_notice(&self, notice: &Notice) -> Result<Option<Vec<u8>>, Disconnect> {
-        let session = self.sessions.get(&notice.session_id).filter(|s| s.is_valid());
+        let session = self.channel_session(notice.session_id).filter(|s| s.is_valid());
         let encrypt = notice.encrypt && session.is_some_and(|s| s.keys.is_some());
         let header = Header {
             credit_charge: 0,
@@ -594,14 +683,7 @@ impl Connection {
             let open_exists = self.open_exists(&pending.request);
             let status = if !open_exists {
                 NtStatus::CANCELLED
-            } else if self.locks.try_lock(
-                &pending.path,
-                Owner {
-                    connection: self.id,
-                    file: pending.request.file_id.volatile,
-                },
-                &[pending.range],
-            ) {
+            } else if self.locks.try_lock(&pending.path, pending.owner, &[pending.range]) {
                 NtStatus::SUCCESS
             } else {
                 index += 1;
@@ -628,7 +710,7 @@ impl Connection {
         status: NtStatus,
         body: ResponseBody,
     ) -> Result<Option<Vec<u8>>, Disconnect> {
-        let Some(session) = self.sessions.get(&pending.session_id) else {
+        let Some(session) = self.channel_session(pending.session_id) else {
             return Ok(None);
         };
         let header = Header {
@@ -648,7 +730,8 @@ impl Connection {
             .encode()
             .map_err(|_| Disconnect("failed to encode a response"))?;
         let sign = (!pending.encrypted && session.is_valid() && (pending.signed || session.signing_required))
-            .then_some(pending.session_id);
+            .then(|| session.signer(self.id).cloned())
+            .flatten();
         let encrypted_session = pending.encrypted.then_some(pending.session_id);
         self.seal(vec![Outgoing { bytes, sign }], encrypted_session).map(Some)
     }
@@ -656,8 +739,8 @@ impl Connection {
     /// SMB2 CANCEL ([MS-SMB2] 3.3.5.16): completes the matching pending request with `STATUS_CANCELLED`.
     fn cancel(&mut self, header: &Header, raw: &[u8]) -> Result<Option<Vec<u8>>, Disconnect> {
         if header.flags.contains(HeaderFlags::SIGNED)
-            && let Some(keys) = self.sessions.get(&header.session_id).and_then(|s| s.keys.as_ref())
-            && !keys.signer.verify(raw)
+            && let Some(signer) = self.channel_session(header.session_id).and_then(|s| s.signer(self.id))
+            && !signer.verify(raw)
         {
             warn!(session_id = header.session_id, "bad signature on CANCEL");
             return Ok(None);
@@ -689,10 +772,8 @@ impl Connection {
         self.complete_async(&request, NtStatus::CANCELLED, body)
     }
 
-    pub(crate) fn allocate_session_id(&mut self) -> u64 {
-        let id = self.next_session_id;
-        self.next_session_id += 1;
-        id
+    pub(crate) fn allocate_session_id(&self) -> u64 {
+        self.shared_sessions.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Handles one transport frame; returns the response frame payload, if any.
@@ -703,8 +784,7 @@ impl Connection {
             FrameKind::Transform => {
                 let session_id = transform_session_id(frame).ok_or(Disconnect("short transform header"))?;
                 let key = self
-                    .sessions
-                    .get(&session_id)
+                    .channel_session(session_id)
                     .and_then(|s| s.keys.as_ref())
                     .and_then(|k| k.client_to_server.as_ref())
                     .ok_or(Disconnect("encrypted message for an unknown session"))?;
@@ -745,14 +825,13 @@ impl Connection {
 
     /// Chains, signs and encrypts the responses of a frame.
     fn seal(&self, outgoing: Vec<Outgoing>, encrypted_session: Option<u64>) -> Result<Vec<u8>, Disconnect> {
-        let signers: Vec<Option<u64>> = outgoing.iter().map(|o| o.sign).collect();
-        let mut messages: Vec<Vec<u8>> = outgoing.into_iter().map(|o| o.bytes).collect();
+        let (mut messages, signers): (Vec<Vec<u8>>, Vec<Option<Signer>>) =
+            outgoing.into_iter().map(|o| (o.bytes, o.sign)).unzip();
         chain_compound(&mut messages);
 
         if let Some(session_id) = encrypted_session {
             let key = self
-                .sessions
-                .get(&session_id)
+                .channel_session(session_id)
                 .and_then(|s| s.keys.as_ref())
                 .and_then(|k| k.server_to_client.as_ref())
                 .ok_or(Disconnect("no encryption key"))?;
@@ -762,11 +841,8 @@ impl Connection {
                 .map_err(|_| Disconnect("encryption failed"));
         }
 
-        for (message, sign) in messages.iter_mut().zip(signers) {
-            let Some(session_id) = sign else { continue };
-            let Some(keys) = self.sessions.get(&session_id).and_then(|s| s.keys.as_ref()) else {
-                continue;
-            };
+        for (message, signer) in messages.iter_mut().zip(signers) {
+            let Some(signer) = signer else { continue };
             let flags = u32::from_le_bytes([
                 message[FLAGS_OFFSET],
                 message[FLAGS_OFFSET + 1],
@@ -774,7 +850,7 @@ impl Connection {
                 message[FLAGS_OFFSET + 3],
             ]) | HeaderFlags::SIGNED.bits();
             message[FLAGS_OFFSET..FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
-            keys.signer.sign(message).map_err(|_| Disconnect("signing failed"))?;
+            signer.sign(message).map_err(|_| Disconnect("signing failed"))?;
         }
         Ok(messages.concat())
     }
@@ -880,6 +956,7 @@ impl Connection {
         }
 
         let session_id = response_header.session_id;
+        let reply_signer = reply.signer;
         let bytes = Message::response(response_header, reply.body)
             .encode()
             .map_err(|_| Disconnect("failed to encode a response"))?;
@@ -889,11 +966,13 @@ impl Connection {
         // Interim responses are not signed ([MS-SMB2] 3.3.4.1.1).
         let sign = if encrypted || reply.async_id.is_some() {
             None
+        } else if reply_signer.is_some() {
+            reply_signer
         } else {
-            let session = self.sessions.get(&session_id).filter(|s| s.keys.is_some());
+            let session = self.channel_session(session_id).filter(|s| s.keys.is_some());
             match session {
                 Some(session) if reply.force_sign || (session.is_valid() && (signed || session.signing_required)) => {
-                    Some(session_id)
+                    session.signer(self.id).cloned()
                 }
                 _ => None,
             }
@@ -910,10 +989,7 @@ impl Connection {
         raw: &[u8],
         bytes: &[u8],
     ) {
-        let Some(negotiated) = self.negotiated.as_ref() else {
-            return;
-        };
-        if negotiated.dialect != Dialect::SMB_3_1_1 {
+        if self.negotiated.as_ref().is_none_or(|n| n.dialect != Dialect::SMB_3_1_1) {
             return;
         }
         match command {
@@ -924,7 +1000,25 @@ impl Connection {
             }
             Some(Command::SessionSetup) if status == NtStatus::MORE_PROCESSING_REQUIRED => {
                 // Not for a reauthentication: the keys are already derived.
-                if let Some(session) = self.sessions.get_mut(&session_id)
+                if let Some(binding) = self.bindings.get_mut(&session_id) {
+                    // The session's key signs these responses: the client hashes them signed, as received.
+                    let mut signed = bytes.to_vec();
+                    let flags = u32::from_le_bytes([
+                        signed[FLAGS_OFFSET],
+                        signed[FLAGS_OFFSET + 1],
+                        signed[FLAGS_OFFSET + 2],
+                        signed[FLAGS_OFFSET + 3],
+                    ]) | HeaderFlags::SIGNED.bits();
+                    signed[FLAGS_OFFSET..FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
+                    let signer = self
+                        .sessions
+                        .get(&session_id)
+                        .and_then(|s| s.keys.as_ref())
+                        .map(|k| &k.signer);
+                    if signer.is_some_and(|signer| signer.sign(&mut signed).is_ok()) {
+                        binding.preauth.update(&signed);
+                    }
+                } else if let Some(session) = self.channel_session_mut(session_id)
                     && session.keys.is_none()
                 {
                     session.preauth.update(bytes);
@@ -949,11 +1043,14 @@ impl Connection {
             RequestBody::Negotiate(_) | RequestBody::SessionSetup(_) | RequestBody::Echo
         );
 
-        if let Some(session) = self.sessions.get(&header.session_id) {
+        // A binding is signed with the session's key, which the SESSION_SETUP handler checks.
+        let binding = matches!(&body, RequestBody::SessionSetup(r) if r.flags.contains(SessionSetupFlags::BINDING));
+        if let Some(session) = self.channel_session(header.session_id) {
             if signed
                 && !encrypted
-                && let Some(keys) = session.keys.as_ref()
-                && !keys.signer.verify(raw)
+                && !binding
+                && let Some(signer) = session.signer(self.id)
+                && !signer.verify(raw)
             {
                 warn!(session_id = header.session_id, "bad signature");
                 return Err(NtStatus::ACCESS_DENIED.into());
@@ -981,8 +1078,7 @@ impl Connection {
 
         if needs_session {
             let session = self
-                .sessions
-                .get(&header.session_id)
+                .channel_session(header.session_id)
                 .filter(|s| s.is_valid())
                 .ok_or(NtStatus::USER_SESSION_DELETED)?;
             let needs_tree = !matches!(body, RequestBody::Logoff | RequestBody::TreeConnect(_));
@@ -1071,8 +1167,7 @@ impl Connection {
     }
 
     pub(crate) fn session(&mut self, session_id: u64) -> Result<&mut Session, Fail> {
-        self.sessions
-            .get_mut(&session_id)
+        self.channel_session_mut(session_id)
             .ok_or(Fail::Status(NtStatus::USER_SESSION_DELETED))
     }
 
@@ -1094,16 +1189,47 @@ impl Connection {
     /// Closes the opens of a connection that ended, except the durable ones, which wait for their client to
     /// reclaim them ([MS-SMB2] 3.3.7.1).
     fn disconnect(&mut self) {
-        self.locks.release(self.id, None);
         let connection = self.id;
+        // A session with other channels goes on: one of them takes over what this connection held.
+        let mut ended = Vec::new();
+        for (session_id, session) in &mut self.sessions {
+            if session.channels.remove(&connection).is_none() {
+                continue;
+            }
+            let Some(&heir) = session.channels.keys().next() else {
+                ended.push(*session_id);
+                continue;
+            };
+            debug!(session_id, heir, "channel lost");
+            for (id, open) in &mut session.opens {
+                if open.owner == connection {
+                    let old = Owner { connection, file: *id };
+                    self.locks.rehome(
+                        old,
+                        Owner {
+                            connection: heir,
+                            file: *id,
+                        },
+                    );
+                    self.oplocks.rehome(&open.path, old, heir);
+                    open.owner = heir;
+                }
+            }
+        }
+        self.locks.release(connection, None);
+
+        // The other sessions end: their opens close, except the durable ones.
         let owner = |file| Owner { connection, file };
         let mut durable = Vec::new();
-        for (_, session) in self.sessions.drain() {
+        for session_id in ended {
+            let Some(session) = self.sessions.remove(&session_id) else {
+                continue;
+            };
             for (id, open) in session.opens {
                 if open.durable.is_some() && self.oplocks.durable_qualifies(&open.path, owner(id)) {
                     durable.push((id, open));
                 } else {
-                    finish_open(&self.locks, &self.changes, &self.oplocks, connection, id, open);
+                    finish_open(&self.locks, &self.changes, &self.oplocks, id, open);
                 }
             }
         }
@@ -1117,7 +1243,7 @@ impl Connection {
                     open.search = None;
                     self.durable.park(open, info, owner(id));
                 }
-                _ => finish_open(&self.locks, &self.changes, &self.oplocks, connection, id, open),
+                _ => finish_open(&self.locks, &self.changes, &self.oplocks, id, open),
             }
         }
     }

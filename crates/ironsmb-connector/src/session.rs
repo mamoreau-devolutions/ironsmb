@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
-use ironsmb_crypto::{PreauthHash, SessionKeys};
+use ironsmb_crypto::{PreauthHash, SessionKeys, Signer};
 use ironsmb_pdu::{
-    Command, Dialect, HeaderFlags, Message, NtStatus, ResponseBody, SecurityMode, SessionFlags, SessionSetupRequest,
+    Command, Dialect, HeaderFlags, Message, NtStatus, ResponseBody, SecurityMode, SessionFlags, SessionSetupFlags,
+    SessionSetupRequest,
 };
 use sspi::network_client::NetworkClient;
 
@@ -45,6 +46,8 @@ pub enum SessionStep {
     Established(SessionInfo),
     /// The reauthentication succeeded; the session keeps its keys ([MS-SMB2] 3.2.5.3.2).
     Reauthenticated,
+    /// The connection is a new channel of the session; this key signs its messages ([MS-SMB2] 3.2.5.3.3).
+    Bound(Signer),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +67,9 @@ pub struct SessionSetup {
     session_id: u64,
     state: State,
     reauthentication: bool,
+    /// For a session binding: the session's signing key, which signs the requests and the intermediate
+    /// responses.
+    binding: Option<Signer>,
 }
 
 impl SessionSetup {
@@ -84,7 +90,33 @@ impl SessionSetup {
             session_id: 0,
             state: State::Initial,
             reauthentication: false,
+            binding: None,
         })
+    }
+
+    /// Binds the established session `session_id` to this connection, a new channel ([MS-SMB2] 3.2.4.1.7,
+    /// 3.2.5.3.3). `info` describes the new connection, which negotiated the session's dialect with the same
+    /// `ClientGuid`; `session_signer` is the session's signing key: the driver signs the requests with it.
+    /// The same user authenticates again; the exchange ends with [`SessionStep::Bound`].
+    pub fn bind(
+        info: &ConnectionInfo,
+        credentials: &Credentials,
+        network: Arc<dyn NetworkClient + Send + Sync>,
+        session_id: u64,
+        session_signer: Signer,
+    ) -> ConnectorResult<Self> {
+        if !info.supports_multichannel() {
+            return Err(ConnectorError::protocol("the connection does not support multichannel"));
+        }
+        let mut setup = Self::new(info, credentials, network)?;
+        setup.session_id = session_id;
+        setup.binding = Some(session_signer);
+        Ok(setup)
+    }
+
+    /// `true` for a session binding.
+    pub fn is_binding(&self) -> bool {
+        self.binding.is_some()
     }
 
     /// Reauthenticates the existing session `session_id` ([MS-SMB2] 3.2.4.2.3.1), when the server answered
@@ -125,6 +157,11 @@ impl SessionSetup {
         }
         SessionSetupRequest {
             security_mode,
+            flags: if self.binding.is_some() {
+                SessionSetupFlags::BINDING
+            } else {
+                SessionSetupFlags::empty()
+            },
             security_buffer: token,
             ..SessionSetupRequest::default()
         }
@@ -173,6 +210,15 @@ impl SessionSetup {
         };
 
         if status == NtStatus::MORE_PROCESSING_REQUIRED {
+            // The session's key signs the intermediate responses of a binding.
+            if let Some(signer) = &self.binding
+                && response.header.flags.contains(HeaderFlags::SIGNED)
+                && !signer.verify(message)
+            {
+                return Err(ConnectorError::protocol(
+                    "invalid signature on a session binding response",
+                ));
+            }
             if self.info.dialect == Dialect::SMB_3_1_1 {
                 self.preauth.update(message);
             }
@@ -204,6 +250,9 @@ impl SessionSetup {
             }
             tracing::debug!(session_id = self.session_id, "session reauthenticated");
             return Ok(SessionStep::Reauthenticated);
+        }
+        if self.binding.is_some() {
+            return self.finish_binding(&response.header.flags, message);
         }
 
         let flags = body.session_flags;
@@ -271,5 +320,34 @@ impl SessionSetup {
             encrypt_data,
             keys,
         }))
+    }
+
+    /// Derives the channel's signing key from the new authentication and checks the final response with it.
+    fn finish_binding(&self, flags: &HeaderFlags, message: &[u8]) -> ConnectorResult<SessionStep> {
+        if !self.sspi.is_complete() {
+            return Err(ConnectorError::protocol(
+                "the session binding did not complete the security context",
+            ));
+        }
+        let gss_key = self.sspi.session_key()?;
+        if gss_key.is_empty() {
+            return Err(ConnectorError::protocol("the security context has no session key"));
+        }
+        // Only the signing key is new: the channel encrypts with the session's keys.
+        let signer = SessionKeys::derive(
+            self.info.dialect,
+            &gss_key,
+            Some(&self.preauth),
+            None,
+            self.info.signing_algorithm,
+        )
+        .signer;
+        if !flags.contains(HeaderFlags::SIGNED) || !signer.verify(message) {
+            return Err(ConnectorError::protocol(
+                "the final session binding response is not signed with the channel's key",
+            ));
+        }
+        tracing::debug!(session_id = self.session_id, "session bound to a new channel");
+        Ok(SessionStep::Bound(signer))
     }
 }
