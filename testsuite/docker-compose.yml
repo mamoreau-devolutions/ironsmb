@@ -5,6 +5,16 @@
 #     IRONSMB_TEST_PASSWORD=Wonderland-2026 cargo test -p ironsmb-testsuite remote
 #
 # Port 4445 avoids a clash with the host's own SMB server (445 on Windows).
+#
+# The Kerberos tests use an Active Directory domain controller (dc: SMB on 4446, KDC on 4088) and a KDC proxy
+# (https://localhost:8443/KdcProxy) whose CA the client trusts through SSL_CERT_FILE:
+#
+#   docker compose -f testsuite/docker-compose.yml cp kdcproxy:/certs/ca.pem target/kdcproxy-ca.pem
+#   SSL_CERT_FILE=target/kdcproxy-ca.pem IRONSMB_TEST_KERBEROS_SERVER=localhost:4446 \
+#     IRONSMB_TEST_KERBEROS_USER=alice@IRONSMB.TEST IRONSMB_TEST_KERBEROS_PASSWORD=Wonderland-2026 \
+#     IRONSMB_TEST_KERBEROS_SPN=cifs/dc.ironsmb.test IRONSMB_TEST_KERBEROS_SHARE=data \
+#     IRONSMB_TEST_KDC_URLS=tcp://localhost:4088,https://localhost:8443/KdcProxy \
+#     cargo test -p ironsmb-testsuite remote_kerberos
 services:
   samba:
     build: ./samba
@@ -13,6 +23,34 @@ services:
       - "${SAMBA_PORT:-4445}:445"
     healthcheck:
       test: ["CMD-SHELL", "smbclient -L localhost -U alice%Wonderland-2026 >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  dc:
+    build: ./samba-ad
+    hostname: dc
+    domainname: ironsmb.test
+    # Provisioning writes NT ACLs (security.* extended attributes).
+    privileged: true
+    ports:
+      - "${DC_SMB_PORT:-4446}:445"
+      - "${DC_KDC_PORT:-4088}:88"
+    healthcheck:
+      test: ["CMD-SHELL", "smbclient -L localhost -U alice%Wonderland-2026 >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 5s
+      retries: 90
+
+  kdcproxy:
+    build: ./kdcproxy
+    depends_on:
+      dc:
+        condition: service_healthy
+    ports:
+      - "${KDC_PROXY_PORT:-8443}:8443"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost', 8443), 2)"]
       interval: 2s
       timeout: 5s
       retries: 30

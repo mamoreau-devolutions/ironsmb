@@ -8,12 +8,19 @@
 //!   server; the DFS test runs only when it is set.
 //!
 //! Without `IRONSMB_TEST_SERVER`, the tests pass without doing anything.
+//!
+//! The Kerberos test runs against an Active Directory domain controller when `IRONSMB_TEST_KERBEROS_SERVER`
+//! is set, with `IRONSMB_TEST_KERBEROS_USER` (`user@REALM`), `IRONSMB_TEST_KERBEROS_PASSWORD`,
+//! `IRONSMB_TEST_KERBEROS_SPN`, `IRONSMB_TEST_KERBEROS_SHARE` and `IRONSMB_TEST_KDC_URLS`: the KDC URLs to try,
+//! comma-separated (`tcp://dc:88`, or a KDC proxy such as `https://proxy/KdcProxy`, whose certificate must
+//! be trusted: `SSL_CERT_FILE` names a PEM file of trusted roots).
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ironsmb_server::Dialect;
+use ironsmb_tokio::connector::{SspiBackend, SspiPackage};
 use ironsmb_tokio::pdu::NtStatus;
-use ironsmb_tokio::{Client, ClientConfig, DfsResolver, EncryptionMode, OpenOptions, Tree};
+use ironsmb_tokio::{Client, ClientConfig, Credentials, DfsResolver, EncryptionMode, OpenOptions, Tree};
 
 use crate::common::{credentials_for, init_tracing, pattern, severable_client};
 
@@ -453,4 +460,49 @@ async fn remote_multichannel() {
     }
     tree.remove_directory(&dir).await.expect("rmdir");
     session.logoff().await.expect("logoff");
+}
+
+/// Kerberos only (no NTLM fallback), with the KDC reached directly and through a KDC proxy.
+#[tokio::test]
+async fn remote_kerberos() {
+    let Some(server) = std::env::var("IRONSMB_TEST_KERBEROS_SERVER")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    init_tracing();
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+    let (user, password) = (var("IRONSMB_TEST_KERBEROS_USER"), var("IRONSMB_TEST_KERBEROS_PASSWORD"));
+    let (spn, share) = (var("IRONSMB_TEST_KERBEROS_SPN"), var("IRONSMB_TEST_KERBEROS_SHARE"));
+    let host = server
+        .rsplit_once(':')
+        .map_or(server.as_str(), |(host, _)| host)
+        .to_owned();
+
+    for kdc_url in var("IRONSMB_TEST_KDC_URLS").split(',') {
+        let mut credentials = Credentials::new(&user, &password).with_package(SspiPackage::Kerberos);
+        credentials.backend = SspiBackend::Portable;
+        credentials.kdc_url = Some(kdc_url.to_owned());
+        credentials.spn = Some(spn.clone());
+        // Signing, then encryption, with keys derived from the Kerberos session key.
+        for encryption in [EncryptionMode::Disabled, EncryptionMode::Required] {
+            let config = ClientConfig {
+                encryption,
+                ..ClientConfig::default()
+            };
+            let client = Client::connect(server.as_str(), &host, config).await.expect("connect");
+            let session = client
+                .authenticate(&credentials)
+                .await
+                .unwrap_or_else(|error| panic!("Kerberos through {kdc_url}: {error}"));
+            let tree = session.tree_connect(&share).await.expect("tree connect");
+            let path = unique_dir("kerberos");
+            let data = pattern(100_000, 3);
+            tree.write_file(&path, &data).await.expect("write");
+            assert!(tree.read_file(&path).await.expect("read") == data, "{kdc_url}");
+            tree.remove_file(&path).await.expect("remove");
+            session.logoff().await.expect("logoff");
+        }
+    }
 }

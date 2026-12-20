@@ -33,7 +33,8 @@ Options:
   -p, --password <pass>     password (default: $IRONSMB_PASSWORD)
       --package <name>      negotiate (default), ntlm or kerberos
       --sspi <library>      auto (default), sspi-rs or system
-      --kdc <url>           KDC URL, such as tcp://dc.example.com:88
+      --kdc <url>           KDC URL, such as tcp://dc.example.com:88 or a KDC proxy
+                            https://gateway.example.com/KdcProxy
       --min <dialect>       lowest dialect to offer (2.0.2)
       --max <dialect>       highest dialect to offer (3.1.1)
       --encrypt <mode>      auto (default), required or disabled

@@ -14,6 +14,11 @@ categories.workspace = true
 [lib]
 doctest = false
 
+[features]
+default = ["kdc-proxy"]
+# Kerberos through a KDC proxy (`https://` KDC URLs).
+kdc-proxy = ["ironsmb-connector/kdc-proxy"]
+
 [dependencies]
 ironsmb-core = { workspace = true }
 ironsmb-pdu = { workspace = true } # public

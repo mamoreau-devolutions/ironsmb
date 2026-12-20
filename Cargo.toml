@@ -16,8 +16,8 @@ categories = ["network-programming", "filesystem"]
 ironsmb-core = { path = "crates/ironsmb-core", version = "0.1.0" }
 ironsmb-pdu = { path = "crates/ironsmb-pdu", version = "0.1.0" }
 ironsmb-crypto = { path = "crates/ironsmb-crypto", version = "0.1.0" }
-ironsmb-connector = { path = "crates/ironsmb-connector", version = "0.1.0" }
-ironsmb-tokio = { path = "crates/ironsmb-tokio", version = "0.1.0" }
+ironsmb-connector = { path = "crates/ironsmb-connector", version = "0.1.0", default-features = false }
+ironsmb-tokio = { path = "crates/ironsmb-tokio", version = "0.1.0", default-features = false }
 ironsmb-server = { path = "crates/ironsmb-server", version = "0.1.0" }
 ironsmb = { path = "crates/ironsmb", version = "0.1.0", default-features = false }
 

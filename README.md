@@ -15,6 +15,12 @@ sequence are sans-I/O, and the I/O layer is a thin Tokio driver on top.
 - **Authentication**: NTLM, Kerberos and Negotiate (SPNEGO). The security library is chosen for each session:
   [sspi-rs] (portable, explicit credentials) or the system's (Windows SSPI, which can also log in as the
   current user)
+- **Kerberos through a KDC proxy** ([MS-KKDCP]): a `https://` KDC URL (`Credentials::kdc_url`, or `--kdc` in
+  the CLI) sends the Kerberos exchanges over HTTPS, as through a Devolutions Gateway or a Windows KDC proxy.
+  TLS is rustls with the aws-lc-rs provider, which negotiates the post-quantum hybrid key exchange
+  X25519MLKEM768 when the proxy offers it; the proxy's certificate is checked against the system's roots
+  (or the PEM file named by `SSL_CERT_FILE`). The `kdc-proxy` feature, on by default, brings this in; without
+  it the crates have no TLS or HTTP dependency, and ring is never one.
 - **Client**: concurrent requests on one connection, credit management, multi-credit (large MTU) reads and
   writes, pipelined transfers, compound responses, interim `STATUS_PENDING` responses; open, read, write,
   list (with wildcards), stat, rename, delete, truncate, flush, query and set information, FSCTLs
@@ -126,7 +132,6 @@ IRONSMB_TEST_SERVER=localhost:4445 IRONSMB_TEST_SHARE=data IRONSMB_TEST_USER=ali
 - DCE/RPC is limited to share enumeration, without RPC-level authentication.
 - Logging in as the current user needs the system security library, which is Windows SSPI only: GSSAPI is not
   supported yet, so elsewhere sspi-rs with explicit credentials is used.
-- Kerberos talks to the KDC over TCP or UDP; KDC proxy URLs are not supported.
 - The test server is meant for tests: NTLM only, simplified oplock and lease rules, and blocking file I/O.
 
 ## License
@@ -137,3 +142,4 @@ option.
 [MS-SMB2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/
 [IronRDP]: https://github.com/Devolutions/IronRDP
 [sspi-rs]: https://github.com/Devolutions/sspi-rs
+[MS-KKDCP]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-kkdcp/

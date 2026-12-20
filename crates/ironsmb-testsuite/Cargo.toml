@@ -13,7 +13,7 @@ doctest = false
 test = false
 
 [dev-dependencies]
-ironsmb-tokio = { workspace = true }
+ironsmb-tokio = { workspace = true, features = ["kdc-proxy"] }
 ironsmb-server = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 tempfile = { workspace = true }

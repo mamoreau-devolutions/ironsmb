@@ -17,7 +17,7 @@ name = "ironsmb"
 path = "src/main.rs"
 
 [dependencies]
-ironsmb = { workspace = true, features = ["tokio"] }
+ironsmb = { workspace = true, features = ["tokio", "kdc-proxy"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-std", "io-util", "signal"] }
 tracing-subscriber.workspace = true
 

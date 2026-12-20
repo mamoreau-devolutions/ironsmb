@@ -60,7 +60,9 @@ Sans-I/O state machines for the parts of the connection that are a sequence of m
 
 The SSPI layer wraps sspi-rs (`Negotiate`, with NTLM and Kerberos, and a blocking KDC client) and, on Windows,
 the system SSPI (`AcquireCredentialsHandleW` / `InitializeSecurityContextW`, including the current user's
-credentials). Kerberos steps may block on the KDC, so the driver runs them on a blocking thread.
+credentials). Kerberos steps may block on the KDC, so the driver runs them on a blocking thread. `KdcClient`
+reaches the KDC over TCP or UDP itself and, with the `kdc-proxy` feature, hands `https://` KDC URLs to sspi's
+reqwest client (KDC proxy messages over HTTPS, rustls with aws-lc-rs).
 
 ## ironsmb-tokio
 

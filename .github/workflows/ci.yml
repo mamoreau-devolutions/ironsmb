@@ -47,8 +47,18 @@ jobs:
       - name: Start Samba
         run: docker compose -f testsuite/docker-compose.yml up -d --build --wait
 
+      - name: Trust the KDC proxy's CA
+        run: docker compose -f testsuite/docker-compose.yml cp kdcproxy:/certs/ca.pem "$RUNNER_TEMP/kdcproxy-ca.pem"
+
       - name: Remote tests
         env:
+          SSL_CERT_FILE: ${{ runner.temp }}/kdcproxy-ca.pem
+          IRONSMB_TEST_KERBEROS_SERVER: localhost:4446
+          IRONSMB_TEST_KERBEROS_USER: alice@IRONSMB.TEST
+          IRONSMB_TEST_KERBEROS_PASSWORD: Wonderland-2026
+          IRONSMB_TEST_KERBEROS_SPN: cifs/dc.ironsmb.test
+          IRONSMB_TEST_KERBEROS_SHARE: data
+          IRONSMB_TEST_KDC_URLS: tcp://localhost:4088,https://localhost:8443/KdcProxy
           IRONSMB_TEST_SERVER: localhost:4445
           IRONSMB_TEST_SHARE: data
           IRONSMB_TEST_USER: alice
@@ -56,6 +66,10 @@ jobs:
           IRONSMB_TEST_ALL_DIALECTS: "1"
           IRONSMB_TEST_DFS_PATH: dfs\link
         run: cargo test -p ironsmb-testsuite --locked remote -- --nocapture
+
+      # remote_kerberos authenticates with Kerberos only: through the proxy, it must have posted to it.
+      - name: Check that the KDC proxy was used
+        run: docker compose -f testsuite/docker-compose.yml logs kdcproxy | grep -q '"POST /KdcProxy'
 
       - name: Server log
         if: failure()

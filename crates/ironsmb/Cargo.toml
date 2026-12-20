@@ -15,8 +15,10 @@ categories.workspace = true
 doctest = false
 
 [features]
-default = ["tokio"]
+default = ["tokio", "kdc-proxy"]
 tokio = ["dep:ironsmb-tokio"]
+# Kerberos through a KDC proxy (`https://` KDC URLs).
+kdc-proxy = ["ironsmb-connector/kdc-proxy", "ironsmb-tokio?/kdc-proxy"]
 
 [dependencies]
 ironsmb-core = { workspace = true } # public
